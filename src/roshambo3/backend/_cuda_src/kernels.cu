@@ -1679,10 +1679,26 @@ __device__ void optimize_one(const EltA * molA, const TypeA * molA_type, int mol
     //
     // Checked, not asserted: mode 2's
     // shape Tanimoto is bit-identical to a shape-only screen's over the panel.
-    // Slot 0 holds the winning `total`, slot 1 the winning `ts`, so the
-    // incumbent to beat is read from whichever slot the criterion is.
-    const float sel  = color_in_loop ? total : ts;
-    const float best = color_in_loop ? scores_register[0] : scores_register[1];
+    //
+    // The SHAPE criterion is the raw overlap, not the Tanimoto computed from
+    // it (NUMERICS_POLICY section 4i). `va[0] + vb[0]` is fixed for the pair --
+    // self-overlaps do not move under the pose -- so `ts` is strictly
+    // increasing in `vs[0]` across this pair's starts and the two orderings are
+    // the same function. Comparing the overlap does not push each candidate
+    // through a divide first, which is what let two starts resolve a float32
+    // near-tie differently here than on the field path, which has always
+    // compared its raw accumulator. Mode 3 is unchanged: the combination is not
+    // monotone in a single channel's overlap, so the argument does not reach
+    // it.
+    //
+    // Slot 0 holds the winning `total` and slot 3 the winning overlap already
+    // scaled by the prefactor, so the incumbent is read from whichever slot the
+    // criterion is. Both sides of the shape comparison go through that same
+    // multiply, so the ordering is the ordering of the rounded products and
+    // ties still fall to the earliest start.
+    const float sel  = color_in_loop ? total
+                                     : ROSHAMBO3_SHAPE_PREFACTOR*vs[0];
+    const float best = color_in_loop ? scores_register[0] : scores_register[3];
     if constexpr (RECORD) {
         if (start_objective) *start_objective = sel;
     }

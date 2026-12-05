@@ -153,10 +153,15 @@ optimize_block_conformer(Tag d, const Conformer& a, const LaneBlock& blk,
     // nothing -- so it stays, with the reason corrected rather than the claim
     // retained. `thread_local` because the lifetime is exactly a thread's and
     // threading is internal to the extension.
-    thread_local std::vector<float> best_t, best_sab, best_q, best_tr;
+    // `best_sel` is the per-lane running maximum of the RAW overlap, not of the
+    // Tanimoto: lane l owns pair l, so `s_aa + s_bb[l]` is constant across that
+    // pair's starts and the ratio is strictly increasing in the overlap --
+    // the two orderings are the same function (NUMERICS_POLICY section 4i).
+    // It doubles as the "no start was taken" sentinel: -1 is below any real
+    // overlap, which is a sum of Gaussians and so non-negative.
+    thread_local std::vector<float> best_sel, best_q, best_tr;
     thread_local std::vector<int> best_start;
-    best_t.assign(size_t(W), -1.0f);
-    best_sab.assign(size_t(W), 0.0f);
+    best_sel.assign(size_t(W), -1.0f);
     best_q.assign(size_t(W) * 4, 0.0f);
     best_tr.assign(size_t(W) * 3, 0.0f);
     best_start.assign(size_t(W), 0);
@@ -389,12 +394,13 @@ optimize_block_conformer(Tag d, const Conformer& a, const LaneBlock& blk,
             }
         }
 
-        // Per-lane best, with the same tie-break: descending score, ties by
-        // ascending start index.
-        alignas(64) float bsab[64], bden[64], bq0f[64], bq1f[64], bq2f[64],
+        // Per-lane best, with the same tie-break: descending overlap, ties by
+        // ascending start index. The denominator is no longer formed here --
+        // one divide per pair happens after the start loop instead of one per
+        // start per lane.
+        alignas(64) float bsab[64], bq0f[64], bq1f[64], bq2f[64],
             bq3f[64], bt0f[64], bt1f[64], bt2f[64];
         Store(s_ab, d, bsab);
-        Store(Sub(Add(vs_aa, vs_bb), s_ab), d, bden);
         Store(q0, d, bq0f);
         Store(q1, d, bq1f);
         Store(q2, d, bq2f);
@@ -403,10 +409,8 @@ optimize_block_conformer(Tag d, const Conformer& a, const LaneBlock& blk,
         Store(t1, d, bt1f);
         Store(t2, d, bt2f);
         for (int l = 0; l < blk.n_valid; ++l) {
-            const float ts = (bden[l] > 0.0f) ? (bsab[l] / bden[l]) : 0.0f;
-            if (ts > best_t[size_t(l)]) {
-                best_t[size_t(l)] = ts;
-                best_sab[size_t(l)] = bsab[l];
+            if (bsab[l] > best_sel[size_t(l)]) {
+                best_sel[size_t(l)] = bsab[l];
                 best_start[size_t(l)] = n;
                 const float qq[4] = {bq0f[l], bq1f[l], bq2f[l], bq3f[l]};
                 const float qc[4] = {q_start[0], -q_start[1], -q_start[2],
@@ -421,8 +425,14 @@ optimize_block_conformer(Tag d, const Conformer& a, const LaneBlock& blk,
     }
 
     for (int l = 0; l < blk.n_valid; ++l) {
-        out[l].tanimoto_shape = best_t[size_t(l)];
-        out[l].s_ab = best_sab[size_t(l)];
+        // A lane that took no start keeps the -1 sentinel, exactly as before.
+        const bool taken = best_sel[size_t(l)] >= 0.0f;
+        out[l].s_ab = taken ? best_sel[size_t(l)] : 0.0f;
+        out[l].tanimoto_shape = -1.0f;
+        if (taken) {
+            const float den = s_aa + blk.s_bb[size_t(l)] - out[l].s_ab;
+            out[l].tanimoto_shape = (den > 0.0f) ? (out[l].s_ab / den) : 0.0f;
+        }
         out[l].s_aa = s_aa;
         out[l].s_bb = blk.s_bb[size_t(l)];
         out[l].best_start = best_start[size_t(l)];

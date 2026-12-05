@@ -671,6 +671,12 @@ optimize_pair_field_with(const Conformer& a, const Conformer& b, const Field& f,
     // skipped by the signed-permutation check -- in which case best_m is
     // zeros and rescoring it would score a garbage pose.
     bool have_start = false;
+    // Selection is on the raw overlap, not the Tanimoto: `s_aa + s_bb` is
+    // constant across starts, so the ratio is strictly increasing in the
+    // overlap and the two orderings are the same function (NUMERICS_POLICY
+    // section 4i). -inf rather than -1 because a SAMPLED field estimate, unlike
+    // an exact pair sum, can undershoot below zero.
+    float best_sel = -std::numeric_limits<float>::infinity();
     const float gnorm = 1.0f / (s_aa + s_bb);
     const int n_starts = start_count(start_mode);
 
@@ -726,10 +732,8 @@ optimize_pair_field_with(const Conformer& a, const Conformer& b, const Field& f,
         // rescored, below. That is the whole arm: the rescore is 4x per pair
         // when the reported number needs 1x.
         const float sel_ab = winner_only ? s_ab_field : s_ab;
-        const float den = s_aa + s_bb - sel_ab;
-        const float ts = (den > 0.0f) ? (sel_ab / den) : 0.0f;
-        if (ts > best.tanimoto_shape) {
-            best.tanimoto_shape = ts;
+        if (sel_ab > best_sel) {
+            best_sel = sel_ab;
             best.s_ab = sel_ab;
             best.s_ab_field = s_ab_field;
             best.best_start = n;
@@ -746,10 +750,16 @@ optimize_pair_field_with(const Conformer& a, const Conformer& b, const Field& f,
         }
         if (census) ++census->starts;
     }
-    if (winner_only && have_start) {
-        // ONE exact rescore, on the survivor only. The reported number is still
-        // the exact one; what changed is which start it is computed for.
-        best.s_ab = pair_overlap_at_pose(a, b, best_m, best_t, census);
+    if (have_start) {
+        if (winner_only) {
+            // ONE exact rescore, on the survivor only. The reported number is
+            // still the exact one; what changed is which start it is computed
+            // for.
+            best.s_ab = pair_overlap_at_pose(a, b, best_m, best_t, census);
+        }
+        // One divide per pair rather than one per start. Both arms land here:
+        // the selection above is on an overlap either way, so the conversion
+        // is the same code for both.
         const float den = s_aa + s_bb - best.s_ab;
         best.tanimoto_shape = (den > 0.0f) ? (best.s_ab / den) : 0.0f;
     }
@@ -779,6 +789,11 @@ inline void optimize_pairs_field_with(
     bool want_field_score, GradN grad) {
     float gnorm[LANES], best_m[LANES][9], best_t[LANES][3];
     bool have_start[LANES];
+    // Per-lane running maximum of the raw overlap. Lane p owns pair p, so the
+    // comparison stays within one pair and `s_aa + s_bb[p]` is constant across
+    // that pair's starts -- the same monotonicity the scalar path relies on
+    // (NUMERICS_POLICY section 4i).
+    float best_sel[LANES];
     for (int p = 0; p < n_lanes; ++p) {
         out[p] = PairResult();
         out[p].s_aa = s_aa;
@@ -787,6 +802,7 @@ inline void optimize_pairs_field_with(
             winner_only ? -std::numeric_limits<float>::infinity() : -1.0f;
         gnorm[p] = 1.0f / (s_aa + s_bb[p]);
         have_start[p] = false;
+        best_sel[p] = -std::numeric_limits<float>::infinity();
     }
     const int n_starts = start_count(start_mode);
     BatchedPoseState<LANES> S;
@@ -841,10 +857,8 @@ inline void optimize_pairs_field_with(
 
         for (int p = 0; p < n_lanes; ++p) {
             const float sel = winner_only ? s_ab_field[p] : s_ab[p];
-            const float den = s_aa + s_bb[p] - sel;
-            const float ts = (den > 0.0f) ? (sel / den) : 0.0f;
-            if (ts > out[p].tanimoto_shape) {
-                out[p].tanimoto_shape = ts;
+            if (sel > best_sel[p]) {
+                best_sel[p] = sel;
                 out[p].s_ab = sel;
                 out[p].s_ab_field = s_ab_field[p];
                 out[p].best_start = n;
@@ -863,9 +877,11 @@ inline void optimize_pairs_field_with(
         }
     }
     for (int p = 0; p < n_lanes; ++p) {
-        if (winner_only && have_start[p]) {
-            out[p].s_ab =
-                pair_overlap_at_pose(a, *b[p], best_m[p], best_t[p], census);
+        if (have_start[p]) {
+            if (winner_only) {
+                out[p].s_ab =
+                    pair_overlap_at_pose(a, *b[p], best_m[p], best_t[p], census);
+            }
             const float den = s_aa + s_bb[p] - out[p].s_ab;
             out[p].tanimoto_shape = (den > 0.0f) ? (out[p].s_ab / den) : 0.0f;
         }

@@ -786,6 +786,133 @@ equals the result those pairs produce inside a full batch.
 
 ---
 
+## 4i. Start selection compares the raw overlap
+
+Each pair's pose search runs 1, 4, or 10 canonical starts and keeps one. The
+shape criterion is now the start's **raw overlap** `S_AB`, not the shape
+Tanimoto `S_AB / (S_AA + S_BB - S_AB)` computed from it.
+
+`S_AA` and `S_BB` are self-overlaps. They are fixed for the pair and invariant
+under the rigid motion the optimizer applies, so `S_AA + S_BB` is **constant
+across that pair's starts** and the Tanimoto is a strictly increasing function
+of `S_AB` on them. Selecting on either is the same function of the same inputs:
+in exact arithmetic the winning start is identical. What changes is that the
+comparison no longer pushes each candidate through a divide first, so two starts
+can no longer resolve a float32 near-tie differently here than on the paths that
+have always compared a raw accumulator. The tie-break is unchanged: descending
+criterion, ties to the earliest canonical start index.
+
+**This aligns four backends on one rule.** The CUDA field path already selected
+on the raw accumulated overlap (`kernels.cu`, `sv[0] = acc[7]`), as did Metal
+(`kernels.metal`, `key = ov.x`) — whose comment states the reasoning this
+section generalizes: *"Without combo the sum is fixed per pair, so the raw shape
+overlap orders starts the same way its Tanimoto would."* The CPU paths and the
+CUDA analytic path compared the ratio. They now do not.
+
+**Scope.** Shape-only start selection in `_cpu_src/score.hpp`,
+`_cpu_src/field.hpp` (scalar and AVX2-batched), `_cpu_src/grain.hpp`,
+`_cpu_src/grain_conformer.hpp`, and the CUDA analytic `sel`/`best` pair in
+`_cuda_src/kernels.cu`. Mode 3 (combination) still selects on the mixed score:
+it is *not* monotone in a single channel's overlap, so the argument above does
+not reach it. Mode 2 continues to select on shape, and because shape-only and
+mode 2 moved together, its defining property — a pose bit-identical to a
+shape-only screen's — is preserved.
+
+Unchanged: starts, steps, learning rates, Gaussian coefficients, the optimizer
+trajectory, reduction order, the final analytic rescore, the guard
+`den > 0 ? S_AB/den : 0`, and compiler flags. The divide now runs once per pair
+instead of once per start; that is a code-shape consequence, not a throughput
+claim — the selection loop is not where the time goes.
+
+**Three consequences that must not be read as score movement.**
+
+1. *A flipped near-tie moves the pose, not just the score.* Where §4b changed
+   reported order within a tied group and never a number, this changes which of
+   two near-equally-scoring poses is reported. On a near-symmetric molecule the
+   two starts can be visibly different orientations even though their overlaps
+   agree to within float32. Consumers of `ScreenResult.aligned_poses` see that;
+   consumers of the score see a difference of the tie margin.
+2. *The reported ratio can round down.* The quantity being maximized — the
+   overlap — strictly increases by construction. The *reported* float32 ratio
+   need not: `vs/(S-vs)` rounded in float32 is not exactly monotone in the
+   float32 overlap, so taking the larger overlap can yield a marginally smaller
+   rounded Tanimoto. Measured below, and bounded by ~1.5 float32 ULP.
+3. *Inconsistent self-overlaps surface instead of being masked.* When a start's
+   overlap exceeds `S_AA + S_BB`, the old code clamped that start's ratio to 0
+   and so preferred a consistent start; selection on the overlap reports the
+   genuinely largest one. Such rows are refusable either way
+   (`scores.check_self_overlap_bound`, which reads raw volumes and is unaffected
+   by this section), and the offending value now reaches column 3 where that
+   check sees it rather than hiding behind a clamped ratio. By Cauchy-Schwarz
+   this is unreachable on consistent inputs.
+
+### Measured
+
+Two panels. The committed CPU anchor fixture
+(`tests/data/anchor_fixture.npz`, 16,384 pairs of real PubChem3D conformers at
+its recorded settings), and a 524,288-pair synthetic panel built with
+`make_golden`'s molecule-shaped random-walk recipe. Both selection rules are
+evaluated from per-start scores taken with the `only_start` diagnostic, so the
+disagreement is measured directly rather than inferred from the absence of
+movement. The kernel's own `winning_starts` census was separately confirmed to
+equal the overlap argmax on every anchor row, which is what pins that the
+implemented rule is the declared one.
+
+| backend | panel | starts | pairs | rule disagreements | max abs ΔT |
+|---|---|---|---|---|---|
+| CPU | anchor (real) | 4 (shipped) | 16,384 | **0** | 0 |
+| CPU | anchor (real) | 10 | 16,384 | **0** | 0 |
+| CPU | synthetic | 4 (shipped) | 524,288 | **0** | 0 |
+| CPU | synthetic | 10 | 524,288 | 69 (1.32e-4) | 1.79e-07 |
+| CUDA analytic | synthetic | 4 (shipped) | 524,288 | **0** | 0 |
+| CUDA analytic | synthetic | 10 | 524,288 | ≥14 (2.7e-5) † | — |
+
+† **The CUDA count is a lower bound, not an exact reproduction.** The CPU
+measurement read the kernel's own per-start float32 Tanimotos, so it is faithful.
+On CUDA the pre-4i criterion has to be reconstructed from `start_objectives` and
+columns 5/6, which are prefactor-scaled, while the kernel divided *unscaled*
+reduced overlaps — the prefactor cancels mathematically but not bitwise.
+Reconstructing in float64 reports 0 disagreements and reconstructing at the
+kernel's float32 reports 14; the float64 figure is an artifact of excess
+precision masking the rounding that causes the flips, and is recorded here only
+so the discrepancy is not rediscovered as a contradiction.
+
+**At the shipped start mode the change is bit-identical on every pair measured**
+— 540,672 on CPU and 524,288 on CUDA — and `tests/test_anchor.py` reproduces its
+committed fixture unchanged, so the fixture was *not* regenerated, because it
+did not move. The golden FIELD arm is unaffected by construction: it is
+shape-only at `start_mode=1` and the field path already selected on the raw
+accumulator. On both backends the kernel's own recorded winner was confirmed
+equal to the overlap argmax on every row, which is what pins that the
+implemented rule is the declared one.
+
+Why the shipped mode is clean, and the 10-start mode is not: the four canonical
+starts are maximally separated, so their converged overlaps are far apart. The
+distance between a pair's top two start objectives has median 392,922 float32
+ULP at 4 starts, with 6 of 16,384 anchor rows inside 4 ULP. At 10 starts the
+extra starts sit closer together: the median falls to 29,989 ULP and 2,823 of
+524,288 synthetic rows land inside 4 ULP. Disagreements are drawn from that
+near-tie population and are a small fraction of it.
+
+Of the 69 disagreements, 48 report a marginally *lower* Tanimoto — consequence
+2 above, and the reason the max movement is quoted as an absolute bound rather
+than as a one-sided improvement.
+
+**Build caveat.** The numbers above were taken on a `native` development build,
+which `assert_arithmetic_pinned` refuses to have quoted. They are the
+development signal that this change behaves as derived; the receipt for the
+declaration must be re-taken on a Release build with the explicit architecture
+list, under the canonical `GpuLock`, and routed through `build_run_record()`
+per section 5.
+
+**Verdict.** Declared because section 2 admits no exception for a small change.
+It is a tie-resolution rule, not a change to what is computed, and is graded
+with §4b rather than §4e — the measured movement above is the evidence for that
+grading rather than an assumption behind it. At the shipped start mode no
+movement was observed at all. Bit identity across CPU architectures is not
+promised.
+
+
 ## 5. What a run must record
 
 Every run record carries `roshambo3.numerics.numerics_stamp()` — the

@@ -66,7 +66,15 @@ def test_native_objectives_can_be_requested_without_ids(live_cuda):
     inputs=gpu_inputs(seeded_panel())
     objectives=np.full((32,4),np.nan,np.float32)
     rows=live_cuda.score_pairs(**inputs,pose_search=PoseSearch.ANALYTIC,start_objectives=objectives)
-    np.testing.assert_array_equal(rows[:,1],np.max(objectives,axis=1))
+    assert np.isfinite(objectives).all()
+    # The shape objective is the start-selection criterion, which since
+    # NUMERICS_POLICY section 4i is the prefactor-scaled OVERLAP (column 3) and
+    # no longer the Tanimoto (column 1). Both are maximized by the same start --
+    # the Tanimoto is strictly increasing in the overlap at fixed self-overlaps
+    # -- so the winner is what is pinned here, not an equality between an
+    # objective and a column that now carries a different quantity. The FIELD
+    # twin has always said the same thing (test_numerics_cuda_field_winners).
+    np.testing.assert_array_equal(rows[:,3],np.max(objectives,axis=1))
 
 
 def test_metadata_rejects_overlapping_outputs(live_cuda):
