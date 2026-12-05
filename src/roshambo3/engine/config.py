@@ -448,6 +448,27 @@ class ScreenConfig:
     mixing: float = 0.0
     """0 = shape, 1 = color, in between = a mixed objective."""
 
+    similarity: str = "tanimoto"
+    """Which similarity the reported ratio is -- see :mod:`roshambo3.similarity`.
+
+    ``"tversky"`` additionally needs :attr:`tversky_weight`. It is shape-only
+    for now and refused together with color, because the combination score
+    blends two channel ratios and a Tversky away from X=0.5 gives the two
+    channels different ceilings, so ``mixing`` would stop weighting comparable
+    quantities.
+
+    Named ``similarity`` and not ``metric``: :mod:`roshambo3.metrics` is the
+    evaluation machinery (recall, enrichment, rank agreement) and a second
+    sense of "metric" here would be a standing trap."""
+
+    tversky_weight: Optional[float] = None
+    """The **query** weight ``X`` in ``[0, 1]`` for ``similarity="tversky"``.
+
+    ``X=1`` reports ``C/A`` -- how much of the query is covered -- ``X=0``
+    reports ``C/B``, and ``X=0.5`` is Dice. One value per run, not per query.
+    Refused unless the similarity is Tversky, so a weight cannot be set and
+    silently ignored."""
+
     steps: int = 25
     lr_t: Optional[float] = None
     """None derives it from ``steps``. Give both only with a reason."""
@@ -775,6 +796,9 @@ class ScreenConfig:
             "pose_search": self.pose_search,
             "color": bool(self.color),
             "mixing": float(self.mixing),
+            "similarity": str(self.similarity),
+            "tversky_weight": (None if self.tversky_weight is None
+                               else float(self.tversky_weight)),
             "steps": int(opt["steps"]),
             "lr_t": float(opt["lr_t"]),
             "lr_q": float(opt["lr_q"]),

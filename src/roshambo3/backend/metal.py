@@ -858,6 +858,8 @@ def score_pairs(
     pose_search=PoseSearch.FIELD,
     color=False,
     mixing=0.0,
+    similarity="tanimoto",
+    tversky_weight=None,
     steps=25,
     lr_q=0.1,
     lr_t=0.4,
@@ -898,6 +900,17 @@ def score_pairs(
         raise ValueError("invalid start mode or steps")
     if not 0 <= mixing <= 1 or not color and mixing != 0:
         raise ValueError("mixing must be in [0,1] and zero for shape-only")
+    # Refused, not ignored. Metal's kernels still divide by the Tanimoto
+    # denominator, so honouring this argument here would report Tanimotos under
+    # a Tversky-shaped call -- and on the device top-K path it would rank on
+    # the wrong quantity too. CPU and CUDA implement it; Metal is a follow-on.
+    from .. import similarity as _similarity
+    _similarity.validate(similarity, tversky_weight)
+    if similarity != _similarity.TANIMOTO:
+        raise NotImplementedError(
+            f"the metal backend does not implement similarity={similarity!r}; "
+            "it is available on the cpu and cuda backends. Refused rather "
+            "than silently reporting a Tanimoto.")
     if not all(
         np.isfinite(x) and x > 0 for x in (lr_q, lr_t, field_spacing_a, field_pad_a)
     ):

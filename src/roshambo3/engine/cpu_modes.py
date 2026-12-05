@@ -112,7 +112,8 @@ def prepare_block_self(cpu, coords, values, binding, prepared_library,
 def score_block(cpu, qc, qt, qn, coords, counts, pq, pl, r, p, context,
                 fields, handle, *, spacing, padding, opt, start_mode,
                 mixing, rescore, final_start_policy="winner",
-                library_self_supplied=None):
+                library_self_supplied=None,
+                similarity="tanimoto", tversky_weight=None):
     """Score one block. ``library_self_supplied``, a caller-owned dict, gets
     how many library rows' shape and color self terms were handed to the
     native scorer rather than left for it to compute. The shape count
@@ -137,6 +138,7 @@ def score_block(cpu, qc, qt, qn, coords, counts, pq, pl, r, p, context,
         # Prepared R3G library handles bind their content fingerprint to these
         # interaction matrices even when this call scores only shape.
         interaction_r=r, interaction_p=p, color=False, mixing=0.,
+        similarity=similarity, tversky_weight=tversky_weight,
         steps=int(opt["steps"]), lr_q=float(opt["lr_q"]), lr_t=float(opt["lr_t"]),
         budget_override=opt.get("budget_override"), start_mode=int(start_mode),
         threads=1, prepared_query_fields=fields,

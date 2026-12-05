@@ -127,11 +127,11 @@ def test_native_shape_default_still_matches_explicit_dense_ranking(tmp_path):
     np.testing.assert_array_equal(result[0][1], dense.gids[order])
 
 
-SUPPORTED = {
-    "cpu_worker", "color", "mixing", "pose_search", "color_placement",
-    "steps", "lr_t", "lr_q", "start_mode", "update_rule", "budget_override",
-    "field_spacing_a", "field_pad_a",
-}
+# Imported rather than copied. This set and the engine's must agree exactly --
+# a name in one and not the other either silently skips a refusal check or
+# parametrizes this test over a setting that IS supported -- and two literals
+# that must agree are two things to forget.
+from roshambo3.engine.engine import _CPU_WORKER_CONFIG_FIELDS as SUPPORTED
 
 
 @pytest.mark.parametrize("name", [f.name for f in fields(ScreenConfig)

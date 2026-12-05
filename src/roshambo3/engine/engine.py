@@ -31,6 +31,7 @@ import numpy as np
 from .. import backend as backend_registry
 from ..backend.spec import ColorPlacement, PoseSearch, UpdateRule
 from .. import scores as _scores
+from .. import similarity as _similarity
 from ..scores import N_SCORE_COLUMNS, check_self_overlap_bound
 from .buffers import PinnedPool
 from .config import CPUWorkerOptions, ScreenConfig, unsupported_cells
@@ -199,6 +200,10 @@ _CPU_WORKER_CONFIG_FIELDS = {
     "cpu_worker", "color", "mixing", "pose_search", "color_placement",
     "steps", "lr_t", "lr_q", "start_mode", "update_rule",
     "budget_override", "field_spacing_a", "field_pad_a",
+    # A ScreenConfig field absent from this set makes EVERY worker-route screen
+    # that sets it raise NotImplementedError below, so a new knob has to be
+    # listed here as well as implemented.
+    "similarity", "tversky_weight",
 }
 
 
@@ -749,6 +754,9 @@ class Engine:
                         # layout, and a second copy of the answer on the config
                         # would be a second thing to keep in agreement.
                         library_tile_mode=int(getattr(block, "tile_mode", 1)),
+                        # similarity / tversky_weight arrive through **args:
+                        # for_width() carries them, like every other setting
+                        # the backends take.
                         **args)
                     stats.launch_s += time.perf_counter() - t0
 
@@ -947,6 +955,11 @@ class Engine:
         opt = config.resolved_optimizer()
         if not 0.0 <= float(config.mixing) <= 1.0:
             raise ValueError("mixing must be in [0, 1]")
+        _similarity.validate(config.similarity, config.tversky_weight)
+        if config.similarity != _similarity.TANIMOTO and bool(config.color):
+            raise ValueError(
+                f"similarity={config.similarity!r} is shape-only for now and "
+                "cannot be combined with color scoring")
         scalar_shape = (shape_backend, shape_grain, int(shape_width)) == (
             "scalar_analytic", "scalar", 1)
         retained_field_shape = (
@@ -1645,7 +1658,9 @@ class Engine:
                         spacing=spacing, padding=field_padding, opt=opt,
                         start_mode=config.start_mode, mixing=config.mixing,
                         rescore=mode == "rescore",final_start_policy=final_start_policy,
-                        library_self_supplied=supplied)
+                        library_self_supplied=supplied,
+                        similarity=config.similarity,
+                        tversky_weight=config.tversky_weight)
                     block_sink.ingest_scores(rows, pairs_q, pairs_t)
                     # Counted from the values actually handed to the native
                     # scorer (and, for shape, checked against every row's

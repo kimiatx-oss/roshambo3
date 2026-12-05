@@ -311,6 +311,7 @@
   "test_shape_field_evaluator.py": [],
   "test_shared_cache.py": [],
   "test_sidecar_receipts.py": [],
+  "test_similarity.py": [],
   "test_source_stamp.py": [],
   "test_source_stamp_without_git.py": [],
   "test_sqlite_source.py": [],

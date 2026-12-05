@@ -118,7 +118,7 @@ def evaluate(v_ab: float, v_aa: float, v_bb: float, coeffs) -> float:
     denominator means both sides are empty on this channel, and the only honest
     similarity to report is none.
 
-    **At the endpoints that reading weakens and the behaviour is kept
+    **At the endpoints that reading weakens and the behavior is kept
     deliberately.** At ``X=1`` the denominator is ``A`` alone, so an empty
     query plane gives ``den == 0`` while the library may be far from empty.
     Reporting 0 there is a choice, not a derivation: "what fraction of my query

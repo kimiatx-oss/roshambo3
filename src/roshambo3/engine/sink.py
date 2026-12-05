@@ -200,6 +200,20 @@ class TopK:
             raise ValueError(
                 f"these sinks ranked on different columns ({sorted(cols)}), so "
                 f"their results are not a single ranking and cannot be merged.")
+        # The same argument one step further on. Two sinks can agree on the
+        # column and still hold different QUANTITIES in it, because the ratio
+        # columns do not record which similarity produced them -- so merging a
+        # Tversky partition into a Tanimoto one yields a list ordered by
+        # neither, with nothing in the arrays to show it.
+        sims = {(getattr(s, "similarity", "tanimoto"),
+                 getattr(s, "tversky_weight", None)) for s in sinks}
+        if len(sims) != 1:
+            pretty = sorted(f"{n}" + (f"(X={w})" if w is not None else "")
+                            for n, w in sims)
+            raise ValueError(
+                f"these sinks scored different similarities ({', '.join(pretty)}), "
+                f"so their scores are not comparable and the merged list would "
+                f"be ordered by neither.")
         ks = {s.k for s in sinks}
         if k is None:
             if len(ks) != 1:

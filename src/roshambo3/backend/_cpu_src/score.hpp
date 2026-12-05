@@ -479,7 +479,7 @@ static inline PairResult optimize_pair(const Conformer& a, const Conformer& b,
         // refuses at `2*V_AB > V_AA + V_BB`, i.e. a threshold of half the sum,
         // so a pair whose other starts sat below it used to pass and be ranked,
         // and now reports the offending overlap in column 3 and raises. The
-        // new behaviour is the honest one -- the inputs really are
+        // new behavior is the honest one -- the inputs really are
         // inconsistent -- but a screen that previously completed can now stop
         // on such a row. See NUMERICS_POLICY section 4i, consequence 3.
         best.tanimoto_shape = (den > 0.0f) ? (best.s_ab / den) : 0.0f;
