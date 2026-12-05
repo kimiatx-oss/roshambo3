@@ -36,6 +36,7 @@ from .. import numerics
 
 from ..layout import check_interaction_matrices, library_counts_u8
 from .. import scores as _scores
+from .. import similarity as _similarity
 from ..scores import N_SCORE_COLUMNS, check_self_overlap_bound
 from .color_field_policy import (CPUColorFieldPolicy,
                                  ColorPlaneFieldCalibration)
@@ -1193,6 +1194,8 @@ def score_pairs(
         library_conformer_ids: Optional[np.ndarray] = None,
         library_molecule_ids: Optional[np.ndarray] = None,
         check_stored_self: bool = True,
+        similarity: str = "tanimoto",
+        tversky_weight: Optional[float] = None,
         **inert,
 ) -> Union[np.ndarray, list]:
     """Score ``[n_pairs, 20]`` on the CPU.
@@ -1527,6 +1530,24 @@ def score_pairs(
         raise ValueError("color=True requires a color scoring mode")
     if not use_color and float(mixing) != 0.0:
         raise ValueError("shape_only mode requires mixing=0")
+    # Which similarity the reported ratio is. Validated here so a bad name or
+    # weight is refused at the Python boundary with a reason, rather than
+    # arriving at the kernel as three silently wrong floats.
+    _similarity.validate(similarity, tversky_weight)
+    similarity_coefficients = _similarity.coefficients(similarity,
+                                                       tversky_weight)
+    if similarity != _similarity.TANIMOTO and use_color:
+        # Refused, not silently ignored: the combination score blends two
+        # channel ratios, and under a Tversky with X != 0.5 the two channels
+        # have different ceilings, so `mixing` stops weighting comparable
+        # quantities. That is a real design question (per-channel weights?
+        # what does mixing mean?) and it is deferred, not answered by
+        # reporting a number anyway.
+        raise ValueError(
+            f"similarity={similarity!r} is shape-only for now; it is not "
+            "defined for color or combination scoring, where the blend "
+            "weight would no longer combine comparable quantities. Use "
+            "color=False, or similarity='tanimoto'.")
     # Color grains: 0 is the unchanged scalar path; 11 runs eight independent
     # AVX2 conformer lanes; 16 maps each pair's four standard starts to
     # independent start lanes, two pairs per eight-lane block. Both vector
@@ -1766,6 +1787,12 @@ def score_pairs(
         steps=int(opt["steps"]), lr_q=float(opt["lr_q"]),
         lr_t=float(opt["lr_t"]), start_mode=int(start_mode))
     kw["final_start_policy"] = native_final_start_policy
+    if similarity != _similarity.TANIMOTO:
+        # Omitted entirely for the default, so the shipped path reaches the
+        # kernel byte-for-byte as before rather than through a coefficient
+        # branch that happens to evaluate to the same thing.
+        kw["similarity_coefficients"] = [float(c)
+                                         for c in similarity_coefficients]
     if "prepared_shape_library_self_reduced" in inert:
         raise ValueError(
             "prepared_shape_library_self_reduced is an internal prepared-handle value")

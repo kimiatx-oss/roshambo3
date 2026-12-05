@@ -26,6 +26,8 @@
 
 #include "color_view.hpp"
 #include "final_selection_policy.hpp"
+#include <array>
+#include "similarity.hpp"
 #include "grain.hpp"
 #include "field.hpp"
 #include "field_avx2.hpp"
@@ -425,6 +427,30 @@ py::array_t<float> score_pairs(
         kw.contains("final_start_policy")
             ? kw["final_start_policy"].cast<std::string>()
             : "default");
+
+    // Which similarity the reported ratio is. Three coefficients rather than a
+    // name (see similarity.hpp and roshambo3.similarity); absent means the
+    // shipped Tanimoto, whose literal expression is preserved.
+    //
+    // This is read here and applied ONLY where a PairResult becomes a score
+    // row. It deliberately does not enter any kernel: since section 4i the
+    // start is selected on the raw overlap, and every similarity in the family
+    // is strictly increasing in that overlap at the pair's fixed self-overlaps,
+    // so the pose, the winning start and columns 3/5/6 are the same whichever
+    // similarity is asked for. Only the ratio in columns 0/1 differs, and it is
+    // a pure function of those three columns. Pushing it into the optimizer
+    // would add a parameter to every grain, field and AVX2 wrapper to compute
+    // the same answer.
+    Similarity similarity;
+    if (kw.contains("similarity_coefficients") &&
+        !kw["similarity_coefficients"].is_none()) {
+        const auto wc = kw["similarity_coefficients"]
+                            .cast<std::array<double, 3>>();
+        similarity.wa = float(wc[0]);
+        similarity.wb = float(wc[1]);
+        similarity.wc = float(wc[2]);
+        similarity.tanimoto = (wc[0] == 1.0 && wc[1] == 1.0 && wc[2] == -1.0);
+    }
     if (kw.contains("final_start_policy") &&
         kw["final_start_policy"].cast<std::string>() == "all_start")
         field_winner_only = false;
@@ -896,10 +922,17 @@ py::array_t<float> score_pairs(
                     o(row, c) = 0.0f;
                 {
                     const PairResult& R = block_res[size_t(k)];
+                    // A negative tanimoto_shape is the "no start was taken"
+                    // sentinel and is passed through untouched; recomputing it
+                    // from the overlaps would turn it into a 0 that looks like
+                    // a scored row.
                     float t_rep = R.tanimoto_shape;
                     if (field_report_field_score && R.s_ab_field >= 0.0f) {
-                        const float dn = R.s_aa + R.s_bb - R.s_ab_field;
-                        t_rep = (dn > 0.0f) ? (R.s_ab_field / dn) : 0.0f;
+                        t_rep = similarity_ratio(similarity, R.s_ab_field,
+                                                 R.s_aa, R.s_bb);
+                    } else if (t_rep >= 0.0f) {
+                        t_rep = similarity_ratio(similarity, R.s_ab, R.s_aa,
+                                                 R.s_bb);
                     }
                     o(row, 0) = t_rep;
                     o(row, 1) = t_rep;
@@ -1060,8 +1093,12 @@ py::array_t<float> score_pairs(
             // rescored value, which is what every shipping path reads.
             float t_rep = res.tanimoto_shape;
             if (field_report_field_score && res.s_ab_field >= 0.0f) {
-                const float dn = res.s_aa + res.s_bb - res.s_ab_field;
-                t_rep = (dn > 0.0f) ? (res.s_ab_field / dn) : 0.0f;
+                t_rep = similarity_ratio(similarity, res.s_ab_field, res.s_aa,
+                                         res.s_bb);
+            } else if (t_rep >= 0.0f) {
+                // See the block path: the negative sentinel survives.
+                t_rep = similarity_ratio(similarity, res.s_ab, res.s_aa,
+                                         res.s_bb);
             }
             o(row, 0) = t_rep;  // combination == shape, no color
             o(row, 1) = t_rep;
