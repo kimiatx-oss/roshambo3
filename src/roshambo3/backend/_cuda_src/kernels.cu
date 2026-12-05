@@ -1498,7 +1498,15 @@ __device__ void optimize_one(const EltA * molA, const TypeA * molA_type, int mol
                              const int * qcs = nullptr, const int * qce = nullptr,
                              int color_placement = COLOR_PLACEMENT_IN_GRADIENT,
                              float * start_objective = nullptr,
-                             int * winning_start = nullptr, int start_index = 0){
+                             int * winning_start = nullptr, int start_index = 0,
+                             // Similarity coefficients: den = wa*A + wb*B + wc*C.
+                             // Defaults are the Tanimoto (1, 1, -1), and the
+                             // default path keeps its LITERAL expression -- the
+                             // general form is a different FMA contraction, and
+                             // NUMERICS_POLICY section 2 makes that a declared
+                             // change. See roshambo3.similarity.
+                             float sim_wa = 1.0f, float sim_wb = 1.0f,
+                             float sim_wc = -1.0f){
 
     float q[4] = {1.0,0.0,0.0,0.0}; // initial q
     float t[3] = {0.0,0.0,0.0}; // initial t
@@ -1641,7 +1649,10 @@ __device__ void optimize_one(const EltA * molA, const TypeA * molA_type, int mol
     // not evidence of a perfect match.
 
     // shape
-    const float den_s = va[0] + vb[0] - vs[0];
+    const bool sim_default = (sim_wa == 1.0f && sim_wb == 1.0f && sim_wc == -1.0f);
+    const float den_s = sim_default
+                            ? (va[0] + vb[0] - vs[0])
+                            : (sim_wa*va[0] + sim_wb*vb[0] + sim_wc*vs[0]);
     const float ts = (den_s > 0.0f) ? vs[0] / den_s : 0.0f;
 
     // color
@@ -2013,7 +2024,10 @@ __global__ void optimize_pairs_analytic_kernel(
         bool legacy_combo_gradient,
         const float * va_all /* [n_q,2] */, const float * vb_all /* [n_t,2] */,
         float cut2, int color_placement,
-        int * winning_starts, float * start_objectives){
+        int * winning_starts, float * start_objectives,
+        // Similarity coefficients (roshambo3.similarity): den = wa*A + wb*B + wc*C.
+        // Tanimoto (1,1,-1) is the default and keeps its literal expression.
+        float sim_wa = 1.0f, float sim_wb = 1.0f, float sim_wc = -1.0f){
 
     const int DV = 20;
 
@@ -2233,7 +2247,8 @@ __global__ void optimize_pairs_analytic_kernel(
                          scores_register, cut2, molB16, /*probe_out=*/nullptr,
                          qcs, qce, color_placement,
                          start_objectives ? &start_objectives[(size_t)row*N_starts+n] : nullptr,
-                         winning_starts ? &winning_starts[row] : nullptr, n);
+                         winning_starts ? &winning_starts[row] : nullptr, n,
+                         sim_wa, sim_wb, sim_wc);
         }
         __syncthreads();
     }
@@ -2319,6 +2334,8 @@ void optimize_pairs_analytic(
         const float * rmat, const float * pmat, int N_features,
         float * scores, bool optim_color, float lr_q, float lr_t, int nsteps, float mixing_param,
         int start_mode, int device_id, bool legacy_combo_gradient,
+        // Similarity coefficients; see roshambo3.similarity.
+        float sim_wa, float sim_wb, float sim_wc,
         const float * va_all, const float * vb_all,
         int tile_mode, bool qvec, int stage_w, bool stage_i16, bool xhoist, float cut2,
         bool now, bool stage_p3, int opt_mode, int color_loop, int color_placement,
@@ -2423,7 +2440,7 @@ void optimize_pairs_analytic(
                 rmat, pmat, N_features,                                                  \
                 scores, optim_color, lr_q, lr_t, nsteps, mixing_param, start_mode,       \
                 legacy_combo_gradient, va_all, vb_all, cut2, color_placement,             \
-                winning_starts, start_objectives);                                     \
+                winning_starts, start_objectives, sim_wa, sim_wb, sim_wc);               \
             };                                                                           \
             if (winning_starts || start_objectives) launch_metadata_(std::true_type{}); \
             else launch_metadata_(std::false_type{});                                   \
@@ -3985,7 +4002,10 @@ __global__ __launch_bounds__(COMBO_NTHREADS, MINB) void optimize_pairs_field_ker
         float mixing_param, bool legacy_combo_gradient,
         const QueryField * __restrict__ color_grids, int query_stage_width,
         int shape_stage_width, int * winning_starts = nullptr,
-        float * start_objectives = nullptr){
+        float * start_objectives = nullptr,
+        // Similarity coefficients (roshambo3.similarity): den = wa*A + wb*B + wc*C.
+        // Tanimoto (1,1,-1) is the default and keeps its literal expression.
+        float sim_wa = 1.0f, float sim_wb = 1.0f, float sim_wc = -1.0f){
 
     // The field kernel carries the two SHIPPING update rules and no more.
     // Adam, QN2 and BFGS each need per-pose auxiliary state -- 8, 12 and 33
@@ -4761,7 +4781,9 @@ __global__ __launch_bounds__(COMBO_NTHREADS, MINB) void optimize_pairs_field_ker
     // threads writing identical bytes to one output row.
     if (ai == 0 && sgrp == 0){
         const float vs = ROSHAMBO3_FINAL_EXACT_SHAPE ? vsum[0] : bscore;
-        const float den_s = va0 + vb0 - vs;
+        const bool sim_default = (sim_wa == 1.0f && sim_wb == 1.0f && sim_wc == -1.0f);
+        const float den_s = sim_default ? (va0 + vb0 - vs)
+                                        : (sim_wa*va0 + sim_wb*vb0 + sim_wc*vs);
         const float ts = (den_s > 0.0f) ? vs/den_s : 0.0f;
         // At COLOR == 0 the three lines below are the three that shipped:
         // `total` folds to `ts`, and the color Tanimoto and volume to +0.0f.
@@ -4809,6 +4831,8 @@ void optimize_pairs_field(
         const int * molA_types,
         const float * rmat, const float * pmat, int N_features,
         float mixing_param, bool legacy_combo_gradient, int color_mode,
+        // Similarity coefficients; see roshambo3.similarity.
+        float sim_wa, float sim_wb, float sim_wc,
         const QueryField * color_grids,
         int lanes_per_group, int color_residency, int color_stage,
         int interleave, int stream_min_blocks_per_sm,
@@ -5049,7 +5073,7 @@ void optimize_pairs_field(
                 grids_dev, scores, lr_q, lr_t, nsteps, start_mode, va_all, vb_all,           \
                 molA_types, rmat, pmat, N_features,                                          \
                 mixing_param, legacy_combo_gradient, color_grids, QWIDTH, SWIDTH, \
-                winning_starts, start_objectives);          \
+                winning_starts, start_objectives, sim_wa, sim_wb, sim_wc);          \
             launched_ = true;                                                                \
         } while(0)
     #define R3FL13T(TB, WAV, UPD, TIER, APL, MINB, OPT, SG, CL, CT, ILVV, CST, QCT, BAL) \
@@ -5223,6 +5247,7 @@ template void optimize_pairs_analytic<float>(
         const float *, const float *, int,
         float *, bool, float, float, int, float,
         int, int, bool,
+        float, float, float,
         const float *, const float *,
         int, bool, int, bool, bool, float,
         bool, bool, int, int, int, int *, float *);
@@ -5235,6 +5260,7 @@ template void optimize_pairs_analytic<short>(
         const float *, const float *, int,
         float *, bool, float, float, int, float,
         int, int, bool,
+        float, float, float,
         const float *, const float *,
         int, bool, int, bool, bool, float,
         bool, bool, int, int, int, int *, float *);
@@ -5253,6 +5279,7 @@ template void optimize_pairs_field<float>(
         const int *,
         const float *, const float *, int,
         float, bool, int,
+        float, float, float,
         const QueryField *,
         int, int, int,
         int, int,
@@ -5272,6 +5299,7 @@ template void optimize_pairs_field<short>(
         const int *,
         const float *, const float *, int,
         float, bool, int,
+        float, float, float,
         const QueryField *,
         int, int, int,
         int, int,

@@ -558,7 +558,15 @@ void optimize_pairs(py::array_t<float> A, py::array_t<int> AT, py::array_t<int> 
                     // None, or a writable int64 array of CALL_STATS_LEN that
                     // receives this call's counters (see CALL_STATS_* below).
                     py::object call_stats,
-                    py::object winning_starts, py::object start_objectives)
+                    py::object winning_starts, py::object start_objectives,
+                    // Similarity coefficients: den = wa*A + wb*B + wc*C.
+                    // (1, 1, -1) is the shipped Tanimoto, and the kernels keep
+                    // its literal expression rather than evaluating the general
+                    // form -- a different FMA contraction would make a declared
+                    // numerics change out of a default-path refactor. Last in
+                    // the list so every existing caller is unaffected.
+                    // See roshambo3.similarity.
+                    float sim_wa, float sim_wb, float sim_wc)
 {
     const int D  = 4;
     const int DV = 20;
@@ -1429,7 +1437,8 @@ void optimize_pairs(py::array_t<float> A, py::array_t<int> AT, py::array_t<int> 
             coord_residency, min_blocks_per_sm, update_rule,                   \
             start_groups_per_row,                                              \
             d_molA_type, d_rmat, d_pmat, N_features,                           \
-            mixing_param, legacy_combo_gradient, color_mode, d_color_fields,   \
+            mixing_param, legacy_combo_gradient, color_mode,                   \
+            sim_wa, sim_wb, sim_wc, d_color_fields,                            \
             lanes_per_group, color_residency, color_stage, interleave,         \
             stream_min_blocks_per_sm, query_color_residency,                   \
             query_shape_width ? query_shape_width : (int)NmolA,                \
@@ -1446,7 +1455,8 @@ void optimize_pairs(py::array_t<float> A, py::array_t<int> AT, py::array_t<int> 
             d_out_t, d_wi_q, d_wi_s, d_wi_c, n_wi,                              \
             d_rmat, d_pmat, N_features,                                         \
             d_scores, optim_color, lr_q, lr_t, nsteps, mixing_param,            \
-            start_mode, device_id, legacy_combo_gradient, d_va, d_vb,           \
+            start_mode, device_id, legacy_combo_gradient,                       \
+            sim_wa, sim_wb, sim_wc, d_va, d_vb,                                 \
             tile_mode, query_vector_load, stage, stage_i16_eff,                 \
             hoist_cross_product, distance_cutoff_sq, omit_shape_weights,        \
             stage_p3_eff, update_rule, color_loop, color_placement,                \
@@ -1763,7 +1773,9 @@ PYBIND11_MODULE(_roshambo3_cuda, m) {
               std::numeric_limits<double>::quiet_NaN(),
           py::arg("call_stats") = py::none(),
           py::arg("winning_starts") = py::none(),
-          py::arg("start_objectives") = py::none());
+          py::arg("start_objectives") = py::none(),
+          py::arg("sim_wa") = 1.0f, py::arg("sim_wb") = 1.0f,
+          py::arg("sim_wc") = -1.0f);
 
     // ---- the device-resident top-K -----------------------------------------
     // One object per (screen, device). Hand `.handle` to

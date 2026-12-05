@@ -640,6 +640,9 @@ void optimize_pairs_analytic(
         const float * rmat, const float * pmat, int N_features,
         float * scores, bool optim_color, float lr_q, float lr_t, int nsteps, float mixing_param,
         int start_mode, int device_id, bool legacy_combo_gradient,
+        // Similarity coefficients; see roshambo3.similarity. Defaults are the
+        // shipped Tanimoto, whose literal expression the kernels preserve.
+        float sim_wa, float sim_wb, float sim_wc,
         const float * va_all, const float * vb_all,
         int tile_mode, bool qvec, int stage_w, bool stage_i16, bool xhoist, float cut2,
         bool now, bool stage_p3, int opt_mode = 0,
@@ -835,6 +838,7 @@ void optimize_pairs_field(
         const int * molA_types,
         const float * rmat, const float * pmat, int N_features,
         float mixing_param, bool legacy_combo_gradient, int color_mode,
+        float sim_wa, float sim_wb, float sim_wc,
         const QueryField * color_grids,
         // The lane layout and the register budget, both runtime so they can
         // be swept.

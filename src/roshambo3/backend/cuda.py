@@ -22,6 +22,7 @@ from ..layout import (BTILE, MAX_FEATURES, check_interaction_matrices,
                       library_counts_u8)
 from ..numerics import assert_arithmetic_pinned, check_interaction_matrix
 from .. import scores as _scores
+from .. import similarity as _similarity
 from ..scores import N_SCORE_COLUMNS
 
 
@@ -92,6 +93,8 @@ def score_pairs(
     pose_search: PoseSearch = PoseSearch.FIELD,
     color: bool = False,
     mixing: float = 0.0,
+    similarity: str = "tanimoto",
+    tversky_weight: Optional[float] = None,
     steps: int = 25,
     lr_q: float = 0.1,
     lr_t: float = 0.4,
@@ -701,11 +704,26 @@ def score_pairs(
 
     stats = (np.zeros(len(_CALL_STATS_FIELDS), dtype=np.int64)
              if call_stats is not None else None)
+    # Which similarity the reported ratio is. Refused here rather than at the
+    # kernel so a bad name or weight has a reason attached, and refused for
+    # color/combination for the same reason the CPU backend does: `mixing`
+    # would no longer weight comparable quantities once the two channels have
+    # different ceilings.
+    _similarity.validate(similarity, tversky_weight)
+    if similarity != _similarity.TANIMOTO and color:
+        raise ValueError(
+            f"similarity={similarity!r} is shape-only for now; it is not "
+            "defined for color or combination scoring. Use color=False, or "
+            "similarity='tanimoto'.")
+    _sim_wa, _sim_wb, _sim_wc = _similarity.coefficients(similarity,
+                                                         tversky_weight)
+
     ext.optimize_pairs(
         qc, qt, qn, tc, tcnt, rmat, pmat,
         None if dense else pq, None if dense else pt, v,
         optim_color=bool(color),
         mixing_param=float(mixing),
+        sim_wa=float(_sim_wa), sim_wb=float(_sim_wb), sim_wc=float(_sim_wc),
         lr_q=float(lr_q), lr_t=float(lr_t), nsteps=int(steps),
         start_mode=int(start_mode),
         pose_search=int(pose_search),
