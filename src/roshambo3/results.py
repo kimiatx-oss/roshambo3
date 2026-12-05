@@ -276,13 +276,30 @@ class ScreenResult:
         return out
 
     def to_table(self, query: Optional[int] = None) -> dict:
-        """A flat, plain-Python table of hits. Column names, not indices."""
+        """A flat, plain-Python table of hits. Column names, not indices.
+
+        Carries a ``similarity`` column, and ``tversky_weight`` when any row
+        has one. The score columns keep their historical ``tanimoto_*`` names
+        because they are the row layout and renaming them would break every
+        existing reader -- which is exactly why the similarity has to be said
+        somewhere: on a Tversky run those columns do not hold Tanimotos, and an
+        exported table is the point where that stops being recoverable from the
+        objects around it. Columns 3-8 are similarity-independent, so a reader
+        who knows which similarity a table is can always recompute another.
+        """
         rows = self.hits if query is None else [self.hits[query]]
         cols: dict[str, list] = {"query": [], "gid": [], "mol_id": [], "conf_idx": []}
         for name in S.COLUMN_INDEX:
             cols[name] = []
+        cols["similarity"] = []
+        weighted = any(getattr(h, "tversky_weight", None) is not None
+                       for h in rows)
+        if weighted:
+            cols["tversky_weight"] = []
         for h in rows:
             self._ensure_hit_identity(h)
+            sim = getattr(h, "similarity", "tanimoto")
+            weight = getattr(h, "tversky_weight", None)
             for i in range(len(h)):
                 cols["query"].append(h.query_name)
                 cols["gid"].append(int(h.gids[i]))
@@ -290,6 +307,10 @@ class ScreenResult:
                 cols["conf_idx"].append(int(h.conf_idx[i]))
                 for name, idx in S.COLUMN_INDEX.items():
                     cols[name].append(float(h.scores[i, idx]))
+                cols["similarity"].append(sim)
+                if weighted:
+                    cols["tversky_weight"].append(
+                        None if weight is None else float(weight))
         return cols
 
     def to_pandas(self, query: Optional[int] = None):
