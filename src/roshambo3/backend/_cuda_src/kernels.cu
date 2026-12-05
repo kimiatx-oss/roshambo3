@@ -1691,13 +1691,17 @@ __device__ void optimize_one(const EltA * molA, const TypeA * molA_type, int mol
     // monotone in a single channel's overlap, so the argument does not reach
     // it.
     //
-    // Slot 0 holds the winning `total` and slot 3 the winning overlap already
-    // scaled by the prefactor, so the incumbent is read from whichever slot the
-    // criterion is. Both sides of the shape comparison go through that same
-    // multiply, so the ordering is the ordering of the rounded products and
-    // ties still fall to the earliest start.
-    const float sel  = color_in_loop ? total
-                                     : ROSHAMBO3_SHAPE_PREFACTOR*vs[0];
+    // Slot 0 holds the winning `total` for mode 3; slot 3 holds the winning
+    // raw overlap, which is the shape criterion. Slot 3 is deliberately NOT
+    // scaled by the prefactor until after the start loop: that multiply, though
+    // monotone, is not injective in float32 and would merge adjacent overlaps
+    // into ties the raw values do not have -- which the field and Metal paths,
+    // comparing their raw accumulators, never see.
+    //
+    // `start_objective` consequently reports the raw reduced overlap here, the
+    // same quantity and the same units the field path writes (`acc[7]`), so a
+    // caller reading it does not have to know which pose search produced it.
+    const float sel  = color_in_loop ? total : vs[0];
     const float best = color_in_loop ? scores_register[0] : scores_register[3];
     if constexpr (RECORD) {
         if (start_objective) *start_objective = sel;
@@ -1716,7 +1720,14 @@ __device__ void optimize_one(const EltA * molA, const TypeA * molA_type, int mol
         scores_register[0] = total; // combination tanimoto of shape and color
         scores_register[1] = ts; // shape tanimoto
         scores_register[2] = tc; // color tanimoto
-        scores_register[3] = ROSHAMBO3_SHAPE_PREFACTOR*vs[0]; // volume shape
+        // RAW during selection -- the prefactor is applied once after the
+        // start loop (see the launcher). Scaling here would make the
+        // incumbent a rounded product, and multiplying by a constant is
+        // monotone but NOT injective in float32: it merges adjacent overlaps
+        // into ties the raw values do not have, which is the opposite of what
+        // section 4i is for. The value finally written is identical either
+        // way, because it is the same single multiply on the same winner.
+        scores_register[3] = vs[0];                           // volume shape
         scores_register[4] = ROSHAMBO3_COLOR_PREFACTOR*vs[1]; // volumes color
         scores_register[5] = ROSHAMBO3_SHAPE_PREFACTOR*va[0]; // self a
         scores_register[6] = ROSHAMBO3_SHAPE_PREFACTOR*vb[0]; // self b
@@ -2228,6 +2239,11 @@ __global__ void optimize_pairs_analytic_kernel(
     }
 
     if (active){
+        // Slot 3 held the RAW winning overlap so the cross-start comparison
+        // never went through a rounding step (section 4i). It becomes a volume
+        // here, once, which is the same single multiply the per-start store
+        // used to do -- identical bits, applied to the same winner.
+        scores_register[3] *= ROSHAMBO3_SHAPE_PREFACTOR;
         for(int j=0;j<DV;++j) scores[(size_t)row*DV+j] = scores_register[j];
     }
 }

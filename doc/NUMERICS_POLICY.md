@@ -820,9 +820,12 @@ shape-only screen's — is preserved.
 
 Unchanged: starts, steps, learning rates, Gaussian coefficients, the optimizer
 trajectory, reduction order, the final analytic rescore, the guard
-`den > 0 ? S_AB/den : 0`, and compiler flags. The divide now runs once per pair
-instead of once per start; that is a code-shape consequence, not a throughput
-claim — the selection loop is not where the time goes.
+`den > 0 ? S_AB/den : 0`, and compiler flags. On the four CPU sites the divide
+now runs once per pair instead of once per start; that is a code-shape
+consequence, not a throughput claim — the selection loop is not where the time
+goes. **It is not true of the CUDA analytic path**, which still forms `ts` on
+every start because the reported column 1 and the mode-3 `total` need it; what
+changed there is only which value the comparison reads.
 
 **Three consequences that must not be read as score movement.**
 
@@ -840,49 +843,89 @@ claim — the selection loop is not where the time goes.
 3. *Inconsistent self-overlaps surface instead of being masked.* When a start's
    overlap exceeds `S_AA + S_BB`, the old code clamped that start's ratio to 0
    and so preferred a consistent start; selection on the overlap reports the
-   genuinely largest one. Such rows are refusable either way
-   (`scores.check_self_overlap_bound`, which reads raw volumes and is unaffected
-   by this section), and the offending value now reaches column 3 where that
-   check sees it rather than hiding behind a clamped ratio. By Cauchy-Schwarz
-   this is unreachable on consistent inputs.
+   genuinely largest one. By Cauchy-Schwarz this is unreachable on consistent
+   inputs.
+
+   **This can turn a row that previously scored into a hard refusal, and that
+   is a user-visible change.** `scores.check_self_overlap_bound` refuses at
+   `2*V_AB > V_AA + V_BB` — a threshold of *half* the sum, not the sum — so a
+   pair with one wild start and several ordinary ones used to report an
+   ordinary start's ratio and pass the bound, and now reports the wild
+   overlap in column 3 and raises. The direction is one-way (the new winner is
+   the maximum overlap, so the new rule can only refuse a superset of what the
+   old one did) and the refusal is correct — the self-overlaps genuinely do not
+   describe those coordinates — but a screen that previously completed may now
+   stop on such a row.
+
+   The claim does **not** extend to `field.hpp`'s `winner_only` arm. There the
+   selection quantity is a sampled field estimate, and the winner's `s_ab` is
+   overwritten by an exact `pair_overlap_at_pose` rescore before it reaches
+   column 3, so an overshooting *sampled* value can change the chosen pose
+   while never being visible to the bound check.
 
 ### Measured
 
-Two panels. The committed CPU anchor fixture
+Two panels: the committed CPU anchor fixture
 (`tests/data/anchor_fixture.npz`, 16,384 pairs of real PubChem3D conformers at
-its recorded settings), and a 524,288-pair synthetic panel built with
-`make_golden`'s molecule-shaped random-walk recipe. Both selection rules are
-evaluated from per-start scores taken with the `only_start` diagnostic, so the
-disagreement is measured directly rather than inferred from the absence of
-movement. The kernel's own `winning_starts` census was separately confirmed to
-equal the overlap argmax on every anchor row, which is what pins that the
-implemented rule is the declared one.
+its recorded settings) and a 524,288-pair synthetic panel built with
+`make_golden`'s molecule-shaped random-walk recipe.
+
+**Which arm the disagreement counts were taken on, stated because it is not the
+anchor's own.** Both selection rules are evaluated from per-start scores taken
+with the `only_start` diagnostic, which `_cpu_src/interface.cpp` implements in
+the conformer grain alone (`grain=2`) and hard-refuses elsewhere. The anchor
+instrument itself runs the scalar path (`grain=-1`, `score.hpp::optimize_pair`,
+see `bench/numerics_optimizer.py`). So the rows below headed "anchor" use the
+anchor's *inputs* on the conformer grain, not the anchor arm; they are a real
+measurement of a real shipped kernel, but they are not an anchor measurement.
+
+What *was* taken on the anchor's own scalar arm is the separate and stronger
+result that `tests/test_anchor.py` reproduces its committed fixture
+byte-for-byte after this change. On both backends the kernel's own recorded
+winner was also confirmed equal to the overlap argmax on every row, which is
+what pins that the implemented rule is the declared one.
 
 | backend | panel | starts | pairs | rule disagreements | max abs ΔT |
 |---|---|---|---|---|---|
-| CPU | anchor (real) | 4 (shipped) | 16,384 | **0** | 0 |
-| CPU | anchor (real) | 10 | 16,384 | **0** | 0 |
+| CPU | anchor inputs (real) | 4 (shipped) | 16,384 | **0** | 0 |
+| CPU | anchor inputs (real) | 10 | 16,384 | **0** | 0 |
 | CPU | synthetic | 4 (shipped) | 524,288 | **0** | 0 |
 | CPU | synthetic | 10 | 524,288 | 69 (1.32e-4) | 1.79e-07 |
-| CUDA analytic | synthetic | 4 (shipped) | 524,288 | **0** | 0 |
-| CUDA analytic | synthetic | 10 | 524,288 | ≥14 (2.7e-5) † | — |
+| CUDA analytic | synthetic | 4 / 10 | 524,288 each | not measurable — see below | — |
 
-† **The CUDA count is a lower bound, not an exact reproduction.** The CPU
-measurement read the kernel's own per-start float32 Tanimotos, so it is faithful.
-On CUDA the pre-4i criterion has to be reconstructed from `start_objectives` and
-columns 5/6, which are prefactor-scaled, while the kernel divided *unscaled*
-reduced overlaps — the prefactor cancels mathematically but not bitwise.
-Reconstructing in float64 reports 0 disagreements and reconstructing at the
-kernel's float32 reports 14; the float64 figure is an artifact of excess
-precision masking the rounding that causes the flips, and is recorded here only
-so the discrepancy is not rediscovered as a contradiction.
+**The CPU rows are faithful; there is no CUDA disagreement rate, and the
+absence of one is not evidence of zero.** The CPU figures compare the kernel's
+own per-start float32 Tanimotos (column 1 of `only_start` runs) against its own
+per-start overlaps, so both sides are what the kernel really computed. On CUDA
+the pre-4i criterion is no longer recoverable from any output: `start_objectives`
+now carries the raw overlap, and reconstructing `ts` from it yields an exactly
+monotone function of that overlap, whose argmax agrees with the overlap's by
+construction. The kernel's own `ts` was two float32 roundings on top of a
+cancelling subtraction and is far more tie-prone than any reconstruction.
+Measuring the CUDA rate honestly needs the kernel instrumented to emit its
+pre-4i per-start criterion, or two builds compared directly; neither was done,
+and a reconstruction-based "0" would be an artifact of the method rather than a
+property of the change.
+
+What IS pinned on CUDA, on 524,288 pairs at both 4 and 10 starts: the kernel's
+recorded `winning_starts` equals the argmax of the criterion it reports, so the
+implemented rule is the declared one. The same check passes on every CPU row.
 
 **At the shipped start mode the change is bit-identical on every pair measured**
-— 540,672 on CPU and 524,288 on CUDA — and `tests/test_anchor.py` reproduces its
-committed fixture unchanged, so the fixture was *not* regenerated, because it
-did not move. The golden FIELD arm is unaffected by construction: it is
-shape-only at `start_mode=1` and the field path already selected on the raw
-accumulator. On both backends the kernel's own recorded winner was confirmed
+— 540,672 on CPU — and `tests/test_anchor.py` reproduces its committed fixture
+unchanged, so the fixture was *not* regenerated, because it did not move. The golden FIELD arm is unaffected by construction: it is
+shape-only at `start_mode=1` (which is four starts, not one) and the field
+path already selected on the raw accumulator.
+
+**The golden ANALYTIC arm is an open item, not a cleared one.**
+`bench/make_golden.py` writes both a `field` and an `analytic` array into
+`tests/data/golden_scores.npz`, 4x512 = 2,048 GPU pairs at four starts, and the
+analytic arm sits on exactly the code this section changes. Its bit comparison
+is retired (`tests/test_golden.py`), so nothing fails, but `make_golden --check`
+has not been run against this change: it requires the multi-arch Release build
+the committed fixture names, and the measurements above were taken on a
+development build. That check must be run, and its result recorded here, before
+this section is complete. On both backends the kernel's own recorded winner was confirmed
 equal to the overlap argmax on every row, which is what pins that the
 implemented rule is the declared one.
 

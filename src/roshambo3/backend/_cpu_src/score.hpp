@@ -469,12 +469,19 @@ static inline PairResult optimize_pair(const Conformer& a, const Conformer& b,
         // site uses this same guard.
         //
         // Selecting on the overlap rather than on the guarded ratio changes
-        // which start wins in exactly one case, and only among rows the engine
-        // already refuses: when a start's overlap exceeds `s_aa + s_bb`, the
-        // old code clamped its ratio to 0 and so preferred a consistent start,
-        // while this reports the genuinely largest overlap. That puts the
-        // offending value in column 3, where `check_self_overlap_bound` sees
-        // it, instead of hiding it behind a clamped ratio.
+        // which start wins only on inconsistent inputs -- a start whose
+        // overlap exceeds `s_aa + s_bb`, which Cauchy-Schwarz forbids when the
+        // self-overlaps describe these coordinates. The old code clamped such a
+        // start's ratio to 0 and so preferred a consistent one; this reports
+        // the genuinely largest overlap.
+        //
+        // That is a VISIBLE change, not a no-op: `check_self_overlap_bound`
+        // refuses at `2*V_AB > V_AA + V_BB`, i.e. a threshold of half the sum,
+        // so a pair whose other starts sat below it used to pass and be ranked,
+        // and now reports the offending overlap in column 3 and raises. The
+        // new behaviour is the honest one -- the inputs really are
+        // inconsistent -- but a screen that previously completed can now stop
+        // on such a row. See NUMERICS_POLICY section 4i, consequence 3.
         best.tanimoto_shape = (den > 0.0f) ? (best.s_ab / den) : 0.0f;
     }
     if (census) ++census->pairs;

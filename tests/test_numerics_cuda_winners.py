@@ -67,14 +67,18 @@ def test_native_objectives_can_be_requested_without_ids(live_cuda):
     objectives=np.full((32,4),np.nan,np.float32)
     rows=live_cuda.score_pairs(**inputs,pose_search=PoseSearch.ANALYTIC,start_objectives=objectives)
     assert np.isfinite(objectives).all()
-    # The shape objective is the start-selection criterion, which since
-    # NUMERICS_POLICY section 4i is the prefactor-scaled OVERLAP (column 3) and
-    # no longer the Tanimoto (column 1). Both are maximized by the same start --
-    # the Tanimoto is strictly increasing in the overlap at fixed self-overlaps
-    # -- so the winner is what is pinned here, not an equality between an
-    # objective and a column that now carries a different quantity. The FIELD
-    # twin has always said the same thing (test_numerics_cuda_field_winners).
-    np.testing.assert_array_equal(rows[:,3],np.max(objectives,axis=1))
+    # Since NUMERICS_POLICY section 4i the shape objective is the raw reduced
+    # overlap -- the start-selection criterion -- and no longer the Tanimoto.
+    # That is the same quantity, in the same units, the FIELD path writes, but
+    # it is NOT any score column: column 3 is the same overlap scaled by the
+    # shape prefactor, and column 1 is a ratio. So no column equality is
+    # asserted, exactly as test_numerics_cuda_field_winners explains for its
+    # own path. What is pinned is that the recorded winner is the argmax of the
+    # objectives, which is the invariant selection actually has to satisfy.
+    winners=np.zeros(32,np.int32)
+    rows=live_cuda.score_pairs(**inputs,pose_search=PoseSearch.ANALYTIC,
+                               start_objectives=objectives,winning_starts=winners)
+    np.testing.assert_array_equal(winners,np.argmax(objectives,axis=1))
 
 
 def test_metadata_rejects_overlapping_outputs(live_cuda):
