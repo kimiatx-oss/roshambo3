@@ -353,3 +353,82 @@ class TestColorAndCombinationHonourTheSimilarity:
             tol = 32 * np.spacing(
                 np.maximum(np.abs(want), 1e-30).astype(np.float32))
             assert np.all(np.abs(got[:, col].astype(np.float64) - want) <= tol)
+
+
+class TestTheMixedDescentDirection:
+    """The analytic direction against the float64 oracle's central difference.
+
+    This is the check the reporting tests cannot do. Mode 3 ascends the mixed
+    objective, and each channel's raw overlap derivative is weighted by that
+    channel's own dT/dC before mixing. Get that weight wrong and the optimizer
+    still converges, to a pose that looks entirely reasonable, and every check
+    of the reported columns still passes -- because those columns are evaluated
+    at whatever pose the search landed on. Only an independently computed
+    derivative can see it.
+
+    Two KNOWN convention constants separate the two vectors, and neither is a
+    similarity question: the kernel's rotation generators are space-frame
+    half-angle where the oracle's are axis-angle (a factor of 2), and the
+    kernel works in the reduced frame (a factor of 1/COORD_SCALE). They are
+    corrected for here rather than absorbed into a tolerance, so this is an
+    equality and not a direction-only comparison.
+    """
+
+    @staticmethod
+    def _case(seed):
+        rng = np.random.default_rng(seed)
+        nat, nf = 7, 3
+        qc = np.zeros((nat + nf, 4), np.float32)
+        qc[:nat, :3] = rng.normal(0, 1.3, (nat, 3))
+        qc[nat:, :3] = rng.normal(0, 1.3, (nf, 3))
+        lc = np.zeros_like(qc)
+        lc[:nat, :3] = rng.normal(0, 1.1, (nat, 3))
+        lc[nat:, :3] = rng.normal(0, 1.1, (nf, 3))
+        qc[:, 3] = lc[:, 3] = 1
+        r = np.zeros((3, 3), np.float32)
+        p = np.zeros((3, 3), np.float32)
+        r[1:, 1:] = [[0.8, 1.3], [1.3, 0.7]]
+        p[1:, 1:] = [[1.0, 0.6], [0.6, 0.9]]
+        q = rng.normal(size=4)
+        q /= np.linalg.norm(q)
+        return (qc, np.array([0] * nat + [1, 1, 2], np.int32), nat, lc,
+                np.array([nat, 2, 1], np.uint8), r, p,
+                q.astype(np.float32),
+                rng.normal(scale=0.4, size=3).astype(np.float32))
+
+    @pytest.mark.parametrize("name,x", [("tanimoto", None), ("tversky", 0.0),
+                                        ("tversky", 0.25), ("tversky", 0.5),
+                                        ("tversky", 1.0)])
+    @pytest.mark.parametrize("seed", [0, 1, 2, 3])
+    def test_it_matches_the_oracle(self, name, x, seed):
+        from roshambo3.backend import cpu
+        from roshambo3.numerics import COORD_SCALE
+        from roshambo3.reference.color import mixed_similarity_gradient
+
+        qc, qt, nat, lc, lcnt, r, p, q, t = self._case(seed)
+        kw = ({} if name == "tanimoto" else
+              {"similarity_coefficients":
+               [float(c) for c in S.coefficients(name, x)]})
+        analytic = np.asarray(cpu.extension().scalar_combo_direction(
+            qc, qt, nat, lc, lcnt, r, p, q, t, np.float32(0.5), **kw),
+            dtype=np.float64)
+        numerical = np.asarray(mixed_similarity_gradient(
+            qc[:nat, :3].astype(np.float64), lc[:nat, :3].astype(np.float64),
+            qc[nat:, :3].astype(np.float64), qt[nat:].astype(np.int64),
+            lc[nat:, :3].astype(np.float64), np.array([1, 1, 2], np.int64),
+            r.astype(np.float64), p.astype(np.float64), 0.5,
+            q.astype(np.float64), t.astype(np.float64),
+            similarity=name, tversky_weight=x), dtype=np.float64)
+
+        # kernel: [unused, 3 rotation, 3 translation]; oracle: [3 rot, 3 trans]
+        a_rot, a_trn = analytic[1:4], analytic[4:7]
+        n_rot, n_trn = numerical[0:3], numerical[3:6]
+        for a, n, conv, what in ((a_rot, n_rot, 2.0, "rotation"),
+                                 (a_trn, n_trn, 1.0 / float(COORD_SCALE),
+                                  "translation")):
+            assert np.linalg.norm(n) > 0, f"{what}: oracle gradient vanished"
+            cos = abs(float(np.dot(a, n)
+                            / (np.linalg.norm(a) * np.linalg.norm(n))))
+            assert cos > 1 - 1e-6, f"{what} direction: cos {cos}"
+            ratio = np.linalg.norm(a) / np.linalg.norm(n) / conv
+            assert abs(ratio - 1.0) < 2e-3, f"{what} magnitude: {ratio}"

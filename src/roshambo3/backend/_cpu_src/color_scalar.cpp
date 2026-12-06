@@ -6276,7 +6276,29 @@ void bind_scalar_color(py::module_& module) {
            py::array_t<float, py::array::c_style> r,
            py::array_t<float, py::array::c_style> p,
            py::array_t<float, py::array::c_style> q,
-           py::array_t<float, py::array::c_style> t, float mixing) {
+           py::array_t<float, py::array::c_style> t, float mixing,
+           // The descent direction depends on the similarity, through each
+           // channel's dT/dC. Without this the finite-difference check could
+           // only ever confirm the Tanimoto direction.
+           const py::kwargs& kw) {
+            Similarity dir_sim;
+            for (auto item : kw) {
+                const auto key = item.first.cast<std::string>();
+                if (key != "similarity_coefficients")
+                    throw std::invalid_argument(
+                        "scalar_combo_direction does not know the knob '" +
+                        key + "'. Refused rather than ignored.");
+            }
+            if (kw.contains("similarity_coefficients") &&
+                !kw["similarity_coefficients"].is_none()) {
+                const auto w =
+                    kw["similarity_coefficients"].cast<std::array<double, 3>>();
+                dir_sim.wa = float(w[0]);
+                dir_sim.wb = float(w[1]);
+                dir_sim.wc = float(w[2]);
+                dir_sim.tanimoto =
+                    (w[0] == 1.0 && w[1] == 1.0 && w[2] == -1.0);
+            }
             if (qc.ndim() != 2 || qt.ndim() != 1 || qt.shape(0) != qc.shape(0))
                 throw std::invalid_argument(
                     "query types must match query coordinate width");
@@ -6314,7 +6336,8 @@ void bind_scalar_color(py::module_& module) {
             const ColorEvaluation color = color_value_gradient(
                 ac, bc, mat, qs, ls, q.data(), t.data(), nullptr);
             float g[7];
-            mixed_descent(gs, sab, saa, sbb, color, caa, cbb, mixing, g);
+            mixed_descent(gs, sab, saa, sbb, color, caa, cbb, mixing, g,
+                          dir_sim);
             py::array_t<float> out(7);
             for (int k = 0; k < 7; ++k)
                 out.mutable_data()[k] = g[k];
