@@ -917,15 +917,23 @@ unchanged, so the fixture was *not* regenerated, because it did not move. The go
 shape-only at `start_mode=1` (which is four starts, not one) and the field
 path already selected on the raw accumulator.
 
-**The golden ANALYTIC arm is an open item, not a cleared one.**
+**The golden ANALYTIC arm was checked and did not move.**
 `bench/make_golden.py` writes both a `field` and an `analytic` array into
-`tests/data/golden_scores.npz`, 4x512 = 2,048 GPU pairs at four starts, and the
-analytic arm sits on exactly the code this section changes. Its bit comparison
-is retired (`tests/test_golden.py`), so nothing fails, but `make_golden --check`
-has not been run against this change: it requires the multi-arch Release build
-the committed fixture names, and the measurements above were taken on a
-development build. That check must be run, and its result recorded here, before
-this section is complete. On both backends the kernel's own recorded winner was confirmed
+`tests/data/golden_scores.npz`, 4x512 = 2,048 GPU pairs at four starts under
+`ADAGRAD_QADD`, and the analytic arm sits on exactly the code this section
+changes. `make_golden --check` on a multi-arch Release build reports **both
+arms bit-identical** to the committed fixture, so the fixture was not
+regenerated: it already matches.
+
+That comparison additionally crossed two differences it did not have to
+survive, which is why it is worth more than it looks. The committed fixture was
+cut with nvcc 13.2.78 and architecture spec `75,80,86,89,90,120-real,
+120-virtual`; the checking build was nvcc 13.2.86 with
+`75-real,...,90-real,120-real,120-virtual`. Both arms matched across that
+toolkit patch and that architecture respecification as well as across this
+section's change. Per section 8b a bit-identity claim is conditional on the
+pinned toolkit, so this is evidence at one more operating point rather than a
+general portability claim. On both backends the kernel's own recorded winner was confirmed
 equal to the overlap argmax on every row, which is what pins that the
 implemented rule is the declared one.
 
@@ -941,12 +949,14 @@ Of the 69 disagreements, 48 report a marginally *lower* Tanimoto — consequence
 2 above, and the reason the max movement is quoted as an absolute bound rather
 than as a one-sided improvement.
 
-**Build caveat.** The numbers above were taken on a `native` development build,
-which `assert_arithmetic_pinned` refuses to have quoted. They are the
-development signal that this change behaves as derived; the receipt for the
-declaration must be re-taken on a Release build with the explicit architecture
-list, under the canonical `GpuLock`, and routed through `build_run_record()`
-per section 5.
+**Build.** The numbers above were re-taken on a multi-arch Release build
+(nvcc 13.2.86, `75-real,80-real,86-real,89-real,90-real,120-real,120-virtual`,
+`check_build().ok`), not the development build they were first measured on, and
+are identical to it on every row -- the CPU arithmetic here does not depend on
+the build type. GPU work held the canonical `GpuLock`. What is still outstanding
+for section 5 is routing them through `build_run_record()` into a run-record
+JSONL; the figures themselves are from a build that
+`assert_arithmetic_pinned` accepts.
 
 **Verdict.** Declared because section 2 admits no exception for a small change.
 It is a tie-resolution rule, not a change to what is computed, and is graded
