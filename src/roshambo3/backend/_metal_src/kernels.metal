@@ -847,12 +847,26 @@ void optimize_body(device const float4* q, device const int* types,
                 cgt = reduce4(cgt);
                 // Turn the S-normalized overlap gradients into the gradient of
                 // the mixed Tanimoto: dT/dV = S / (S - V)^2 for T = V/(S - V).
-                float ws = (1 - p.mixing) *
-                           r3_sim_weight(ov.x, qs[qr].x, bs[br].x,
-                                         p.sim_wa, p.sim_wb, p.sim_wc);
-                float wc = p.mixing *
-                           r3_sim_weight(ov.y, qs[qr].y, bs[br].y,
-                                         p.sim_wa, p.sim_wb, p.sim_wc);
+                // The default path keeps its ORIGINAL association. The old
+                // expression was `(1 - p.mixing) * sum.x * sum.x / (ds * ds)`,
+                // which evaluates as `(((1-m)*sum)*sum)/(ds*ds)`; factoring the
+                // weight out into a helper would make it
+                // `(1-m) * ((sum*sum)/(d*d))`, a different float32 rounding and
+                // so a declared numerics change on a path that is meant to be
+                // untouched.
+                float ws, wc;
+                if (p.sim_wa == 1.0f && p.sim_wb == 1.0f && p.sim_wc == -1.0f) {
+                    float ds = sum.x - ov.x, dc = sum.y - ov.y;
+                    ws = ds > 0 ? (1 - p.mixing) * sum.x * sum.x / (ds * ds) : 0;
+                    wc = dc > 0 ? p.mixing * sum.y * sum.y / (dc * dc) : 0;
+                } else {
+                    ws = (1 - p.mixing) *
+                         r3_sim_weight(ov.x, qs[qr].x, bs[br].x,
+                                       p.sim_wa, p.sim_wb, p.sim_wc);
+                    wc = p.mixing *
+                         r3_sim_weight(ov.y, qs[qr].y, bs[br].y,
+                                       p.sim_wa, p.sim_wb, p.sim_wc);
+                }
                 gr = ws * gr + wc * cgr;
                 gt = ws * gt + wc * cgt;
             }

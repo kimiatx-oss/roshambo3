@@ -420,6 +420,13 @@ class Engine:
                 bool(config.color) != bool(source_color)):
             raise ValueError("config/source color layouts differ")
         sink = sink if sink is not None else self.make_topk(k=1000)
+        # Stamp the similarity onto the sink. A sink is constructed by the
+        # caller, before the config exists, so it cannot carry this itself --
+        # and TopK.merge's guard reads it with getattr, so without this the
+        # guard sees "tanimoto" on every sink and never refuses anything. It
+        # was dead code until here.
+        sink.similarity = config.similarity
+        sink.tversky_weight = config.tversky_weight
 
         if config.cpu_worker is not None:
             return self._run_cpu_worker_optin(
@@ -1692,6 +1699,15 @@ class Engine:
                     canonical_color_kernel=bool(canonical_color_kernel),
                     final_start_policy=final_start_policy,
                     mixing=float(config.mixing),
+                    # Without these the combo branch of the worker route --
+                    # the DEFAULT production CPU path -- silently scored and
+                    # ranked on the Tanimoto while reporting success.
+                    similarity=config.similarity,
+                    tversky_weight=config.tversky_weight,
+                    # Without these the combo branch of the worker route --
+                    # the DEFAULT production CPU path -- silently scored and
+                    # ranked on the Tanimoto while reporting success.
+
                     shape_backend=shape_backend, shape_grain=shape_grain,
                     shape_width=int(shape_width),
                     shape_field_spacing_angstrom=spacing,

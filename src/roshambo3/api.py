@@ -327,9 +327,14 @@ def screen(queries: Union[PathLike, QuerySet, Sequence],
         groups = set(np.searchsorted(offsets, hit_gids, side="right").tolist())
         touched = {gi: t for gi, t in run_tables().items() if gi in groups}
     catalog = Catalog(corp, run_tables=touched)
+    # Labelled with the similarity that produced them. Without this every hit
+    # list reported "tanimoto", so a Tversky run exported a similarity column
+    # naming the wrong measure -- worse than having no column at all.
     hits = [QueryHits(query_name=qs.names[i], query_index=i,
                       gids=np.asarray(ids), scores=np.asarray(sc),
                       rank_col=sink.rank_col, level=level,
+                      similarity=getattr(sink, "similarity", "tanimoto"),
+                      tversky_weight=getattr(sink, "tversky_weight", None),
                       mol_id=catalog.mol_ids(ids), conf_idx=catalog.conf_indices(ids))
             for i, (sc, ids) in enumerate(per_query)]
     return ScreenResult(hits=hits, corpus=corp, stats=stats, _catalog=catalog)

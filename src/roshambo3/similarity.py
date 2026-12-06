@@ -37,13 +37,21 @@ respect, because the Tanimoto does not have them:
   unlike ``A + B - C``, which approaches zero exactly where the Tanimoto
   approaches 1.
 
-What does NOT change with the similarity: the pose, the winning start, and the
-overlaps themselves. Every similarity here is a strictly increasing function of
-``C`` at fixed ``A`` and ``B`` (for Tversky trivially, since the denominator
-does not involve ``C``; for Tanimoto because ``dT/dC = (A+B)/(A+B-C)^2 > 0``),
-so the search maximizes the same thing whichever is reported. That is what lets
-the optimizer stay untouched, and it is why start selection compares the raw
-overlap (``doc/NUMERICS_POLICY.md`` section 4i).
+**In shape-only and mode 2, the similarity changes nothing but the reported
+ratio** -- not the pose, not the winning start, not the overlaps. Every
+similarity here is a strictly increasing function of ``C`` at fixed ``A`` and
+``B`` (for Tversky trivially, since the denominator does not involve ``C``; for
+Tanimoto because ``dT/dC = (A+B)/(A+B-C)^2 > 0``), so a single-channel search
+maximizes the same thing whichever is reported. That is what lets the optimizer
+stay untouched there, and why start selection compares the raw overlap
+(``doc/NUMERICS_POLICY.md`` section 4i).
+
+**Mode 3 is different and the distinction matters.** Its objective is the
+blend ``(1-m)*T_shape + m*T_color``, which is NOT monotone in either channel's
+overlap alone, so under mode 3 the similarity enters the descent direction --
+through each channel's ``dT/dC`` -- and the cross-start selection. Poses move.
+Any claim that the pose is similarity-independent is a claim about shape-only
+and mode 2 only.
 """
 
 from __future__ import annotations

@@ -47,18 +47,6 @@ class QueryHits:
     so a list ranked on column 7 looks exactly like one ranked on column 0 --
     and a consumer that re-ranks on the wrong one silently returns a different
     order. :meth:`ScreenResult.distinct_molecules_in_hits` is such a consumer."""
-    similarity: str = "tanimoto"
-    """Which similarity columns 0-2 are, and its weight if it has one.
-
-    Carried for exactly the reason :attr:`rank_col` is, and it is the same
-    hazard one step further on: the ratio columns cannot say which similarity
-    produced them, so a Tversky list and a Tanimoto list are indistinguishable
-    from the arrays alone. Merging one into the other, or comparing their
-    scores, is then silently meaningless rather than an error. Columns 3-8 are
-    similarity-independent, so a stored row can always be re-interpreted under
-    a different one -- but only if you know which it currently is."""
-    tversky_weight: "Optional[float]" = None
-    """The query weight ``X`` when :attr:`similarity` is ``"tversky"``."""
     level: str = "conformer"
     """What one row is: ``"conformer"`` or ``"molecule"``.
 
@@ -71,6 +59,25 @@ class QueryHits:
     """Durable molecule identity for each hit, parallel to ``gids``."""
     conf_idx: Optional[np.ndarray] = None
     """Conformer offset within its molecule, parallel to ``gids``."""
+
+    #: Which similarity columns 0-2 are, and its weight if it has one.
+    #:
+    #: Carried for exactly the reason :attr:`rank_col` is, and it is the same
+    #: hazard one step further on: the ratio columns cannot say which
+    #: similarity produced them, so a Tversky list and a Tanimoto list are
+    #: indistinguishable from the arrays alone. Merging one into the other, or
+    #: comparing their scores, is then silently meaningless rather than an
+    #: error. Columns 3-8 are similarity-independent, so a stored row can
+    #: always be re-interpreted under another -- but only if you know which it
+    #: currently is.
+    #:
+    #: LAST in the field order on purpose. QueryHits is constructed
+    #: positionally in places (web/screening.py builds one with six positional
+    #: arguments), so a field inserted in the middle silently shifts every
+    #: argument after it -- which is how an earlier version of this change made
+    #: `level="molecule"` land in `similarity`.
+    similarity: str = "tanimoto"
+    tversky_weight: "Optional[float]" = None
 
     def __len__(self) -> int:
         return int(self.gids.size)

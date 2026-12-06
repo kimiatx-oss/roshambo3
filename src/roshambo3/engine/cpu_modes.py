@@ -170,10 +170,21 @@ def score_block(cpu, qc, qt, qn, coords, counts, pq, pl, r, p, context,
                                      color_rows=supplied_color)
     if rescore:
         shaped = rows
+        # The SECOND caller of rescore_scalar_color. The first, in
+        # backend/cpu.py, was given the coefficients when color modes learned
+        # the similarity; this one was missed, so a Tversky mode 2 screen on
+        # the worker route reported a Tversky shape score in column 1 and a
+        # Tanimoto color score in column 2, and blended the two into column 0.
+        from .. import similarity as _similarity
+        _rescore_kw = ({} if similarity == _similarity.TANIMOTO else
+                       {"similarity_coefficients":
+                        [float(c) for c in _similarity.coefficients(
+                            similarity, tversky_weight)]})
         rows, _ = cpu.extension().rescore_scalar_color(
             qc, qt, qn, coords, counts, pq, pl, r, p, shaped,
             float(mixing), False, False, False, 0,
-            context.color_self, None if handle is None else handle.color_self)
+            context.color_self, None if handle is None else handle.color_self,
+            **_rescore_kw)
         if not np.array_equal(rows[:, 9:20], shaped[:, 9:20]):
             raise RuntimeError("color rescore changed shape-selected pose/start")
     return rows

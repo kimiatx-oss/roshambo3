@@ -1348,7 +1348,7 @@ double channel_weight(const Similarity& sim, double cross, double self_a,
 void mixed_descent(const float shape_g[7], float shape_cross, float shape_aa,
                    float shape_bb, const ColorEvaluation& color,
                    double color_aa, double color_bb, float mixing,
-                   float out[7], const Similarity& sim = Similarity{}) {
+                   float out[7], const Similarity& sim) {
     const double ws = channel_weight(sim, shape_cross, shape_aa, shape_bb);
     const double wc = channel_weight(sim, color.value, color_aa, color_bb);
     out[0] = 0.0f;

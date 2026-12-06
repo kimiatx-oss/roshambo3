@@ -710,7 +710,7 @@ def score_pairs(
     # would no longer weight comparable quantities once the two channels have
     # different ceilings.
     _similarity.validate(similarity, tversky_weight)
-    # Color and combination honour the similarity too, as on the CPU.
+    # Color and combination honour the similarity on this backend too.
     _sim_wa, _sim_wb, _sim_wc = _similarity.coefficients(similarity,
                                                          tversky_weight)
 

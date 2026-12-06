@@ -345,8 +345,9 @@ def build_parser() -> argparse.ArgumentParser:
                    default="tanimoto",
                    help="which similarity to report and rank on. tanimoto "
                         "(default) is C/(A+B-C). tversky is "
-                        "C/(X*A + (1-X)*B) and needs --tversky-weight; it is "
-                        "shape-only and cannot be combined with --color.")
+                        "C/(X*A + (1-X)*B) and needs --tversky-weight. It "
+                        "applies to the color channel and the combination "
+                        "score as well as to shape.")
     s.add_argument("--tversky-weight", type=float, default=None, metavar="X",
                    help="query weight X in [0,1] for --similarity tversky. "
                         "X=1 scores C/A, how much of the QUERY is covered; "
