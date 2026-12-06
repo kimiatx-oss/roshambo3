@@ -3365,8 +3365,8 @@ py::tuple optimize_scalar_combo(
         float* o = mutable_row(worker, row);
         for (int k = 0; k < N_SCORE_COLUMNS; ++k)
             o[k] = 0.0f;
-        o[1] = float(similarity_ratio(sim, sab, saa[ai], sbb[bi]));
-        o[2] = float(similarity_ratio(sim, cab, caa[ai], cbb[bi]));
+        o[1] = float(similarity_ratio_f64(sim, sab, saa[ai], sbb[bi]));
+        o[2] = float(similarity_ratio_f64(sim, cab, caa[ai], cbb[bi]));
         o[0] = (1.0f - mixing) * o[1] + mixing * o[2];
         o[3] = SHAPE_PREFACTOR * sab;
         o[4] = float(cab);
@@ -3397,8 +3397,8 @@ py::tuple optimize_scalar_combo(
         float* o = mutable_row(worker, row);
         for (int k = 0; k < N_SCORE_COLUMNS; ++k)
             o[k] = 0.0f;
-        o[1] = float(similarity_ratio(sim, sab, saa[ai], sbb[bi]));
-        o[2] = float(similarity_ratio(sim, cab, caa[ai], cbb[bi]));
+        o[1] = float(similarity_ratio_f64(sim, sab, saa[ai], sbb[bi]));
+        o[2] = float(similarity_ratio_f64(sim, cab, caa[ai], cbb[bi]));
         o[0] = (1.0f - mixing) * o[1] + mixing * o[2];
         o[3] = SHAPE_PREFACTOR * sab;
         o[4] = float(cab);
@@ -3995,10 +3995,10 @@ py::tuple optimize_scalar_combo(
                         for (int start = 0; start < 4; ++start) {
                             const int lane = pair * 4 + start;
                             const float ts =
-                                float(similarity_ratio(sim, field_shape[lane], saa[ai[lane]],
+                                float(similarity_ratio_f64(sim, field_shape[lane], saa[ai[lane]],
                                                sbb[bi[lane]]));
                             const float tc =
-                                float(similarity_ratio(sim, final_search_color[lane].value,
+                                float(similarity_ratio_f64(sim, final_search_color[lane].value,
                                                caa[ai[lane]], cbb[bi[lane]]));
                             const float objective =
                                 (1.0f - mixing) * ts + mixing * tc;
@@ -4245,9 +4245,9 @@ py::tuple optimize_scalar_combo(
                                 .count();
                     if (with_census) ++stats.color_per_start_final_evaluations;
                     const float ts = float(
-                        similarity_ratio(sim, shape_cross, saa[ai[lane]], sbb[bi[lane]]));
+                        similarity_ratio_f64(sim, shape_cross, saa[ai[lane]], sbb[bi[lane]]));
                     const float tc = float(
-                        similarity_ratio(sim, color_cross, caa[ai[lane]], cbb[bi[lane]]));
+                        similarity_ratio_f64(sim, color_cross, caa[ai[lane]], cbb[bi[lane]]));
                     const float mixed = (1.0f - mixing) * ts + mixing * tc;
                     if (converged_start_is_better(mixed, best_mixed[pair])) {
                         best_mixed[pair] = mixed;
@@ -4685,9 +4685,9 @@ py::tuple optimize_scalar_combo(
                                     .count();
                         if (with_census)
                             ++stats.color_per_start_final_evaluations;
-                        const float ts = float(similarity_ratio(sim, 
+                        const float ts = float(similarity_ratio_f64(sim, 
                             shape_cross, saa[ai[lane]], sbb[bi[lane]]));
-                        const float tc = float(similarity_ratio(sim, 
+                        const float tc = float(similarity_ratio_f64(sim, 
                             color_cross, caa[ai[lane]], cbb[bi[lane]]));
                         const float mixed = (1.0f - mixing) * ts + mixing * tc;
                         if (converged_start_is_better(mixed,
@@ -4991,8 +4991,8 @@ py::tuple optimize_scalar_combo(
                             std::chrono::duration<double>(Clock::now() - tick)
                                 .count();
                     if (with_census) ++stats.color_per_start_final_evaluations;
-                    const float ts = float(similarity_ratio(sim, sab, saa[ai], sbb[bi]));
-                    const float tc = float(similarity_ratio(sim, cab, caa[ai], cbb[bi]));
+                    const float ts = float(similarity_ratio_f64(sim, sab, saa[ai], sbb[bi]));
+                    const float tc = float(similarity_ratio_f64(sim, cab, caa[ai], cbb[bi]));
                     const float mixed = (1.0f - mixing) * ts + mixing * tc;
                     if (converged_start_is_better(mixed, best_mixed)) {
                         best_mixed = mixed;
@@ -5658,9 +5658,9 @@ void bind_scalar_color(py::module_& module) {
             // reporting exactly what it always did.
             const Similarity sim;
             for (int start = 0; start < 4; ++start) {
-                const float ts = float(similarity_ratio(sim, 
+                const float ts = float(similarity_ratio_f64(sim, 
                     shape_values[start], self.data()[0], self.data()[1]));
-                const float tc = float(similarity_ratio(sim, 
+                const float tc = float(similarity_ratio_f64(sim, 
                     color_values[start].value, self.data()[2], self.data()[3]));
                 objectives.mutable_data()[start] =
                     (1.0f - mixing) * ts + mixing * tc;
@@ -6637,7 +6637,7 @@ void bind_scalar_color(py::module_& module) {
                                                      ls, ls, nullptr, nullptr)
                                            : lself[size_t(li[row])];
                         cross_terms += batch_terms[lane];
-                        const float tc = float(similarity_ratio(
+                        const float tc = float(similarity_ratio_f64(
                             rescore_sim, colors[lane].value, aa, bb));
                         o[2] = tc;
                         o[4] = float(colors[lane].value);
@@ -6682,7 +6682,7 @@ void bind_scalar_color(py::module_& module) {
                     // column 0 from the unchanged shape ratio in column 1,
                     // which the shape pass already wrote under this same
                     // similarity.
-                    const float tc = float(similarity_ratio(rescore_sim, ab,
+                    const float tc = float(similarity_ratio_f64(rescore_sim, ab,
                                                             aa, bb));
                     o[2] = tc;
                     o[4] = float(ab);

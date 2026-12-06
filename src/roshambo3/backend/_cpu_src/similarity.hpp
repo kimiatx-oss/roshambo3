@@ -45,10 +45,19 @@ inline float similarity_ratio(const Similarity& s, float c, float a, float b) {
     return (den > 0.0f) ? (c / den) : 0.0f;
 }
 
-//: The float64 twin, for the combination scorer, whose ratios and gradient
+//: The float64 form, for the combination scorer, whose ratios and gradient
 //: weights are computed in double and stored as float.
-inline double similarity_ratio(const Similarity& s, double c, double a,
-                               double b) {
+//
+// DELIBERATELY NOT AN OVERLOAD of `similarity_ratio`. The combo scorer's shape
+// overlaps and self-overlaps are all `float`, so an overload set would make the
+// float version an exact match and silently compute in float32 what the
+// function it replaced -- which took only doubles, and so promoted -- computed
+// in double. That is a one-ULP change to a reported score with nothing at the
+// call site to show it, which is the kind of thing section 2 of
+// NUMERICS_POLICY exists to prevent. Separate names make the precision a
+// choice the call site states.
+inline double similarity_ratio_f64(const Similarity& s, double c, double a,
+                                   double b) {
     const double den = s.tanimoto ? (a + b - c)
                                   : (double(s.wa) * a + double(s.wb) * b +
                                      double(s.wc) * c);
