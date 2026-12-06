@@ -121,6 +121,37 @@ def _panel():
                 start_mode=rec["settings"]["start_mode"], **arrays)
 
 
+def _color_panel(n=48, seed=11):
+    """Pairs carrying real color on both sides.
+
+    The anchor fixture is shape-only, so the color modes need their own panel.
+    Feature types 1 and 2 with a non-trivial interaction matrix, so the color
+    channel is neither empty nor degenerate.
+    """
+    rng = np.random.default_rng(seed)
+    nat, nf = 8, 3
+    q = np.zeros((n, nat + nf, 4), np.float32)
+    b = np.zeros_like(q)
+    q[:, :nat, :3] = rng.normal(0, 1.3, (n, nat, 3))
+    b[:, :nat, :3] = rng.normal(0, 1.1, (n, nat, 3))
+    q[:, nat:, :3] = rng.normal(0, 1.3, (n, nf, 3))
+    b[:, nat:, :3] = rng.normal(0, 1.1, (n, nf, 3))
+    q[:, :, 3] = b[:, :, 3] = 1
+    return dict(
+        query_coords=q,
+        query_types=np.tile(np.array([0] * nat + [1, 1, 2], np.int32), (n, 1)),
+        query_n_atoms=np.full(n, nat, np.int32),
+        library_coords=b,
+        library_counts=np.tile([nat, 2, 1], (n, 1)).astype(np.uint8),
+        pair_query_row=np.arange(n, dtype=np.int32),
+        pair_library_row=np.arange(n, dtype=np.int32),
+        interaction_r=np.array([[0, 0, 0], [0, .8, 1.3], [0, 1.3, .7]],
+                               np.float32),
+        interaction_p=np.array([[0, 0, 0], [0, 1., .6], [0, .6, .9]],
+                               np.float32),
+    )
+
+
 def _bits(a):
     """Bit pattern of a float32 slice.
 
@@ -240,16 +271,85 @@ class TestItRefusesRatherThanReportingSomethingElse:
         with pytest.raises(Exception):
             cpu.score_pairs(**kwargs, **_panel())
 
-    def test_color_and_combination_are_refused_for_now(self):
-        """Deferred, not silently Tanimoto.
+    def test_a_color_mode_contradicting_the_color_flag_is_refused(self):
+        """`color` and `color_mode` name one choice, so a disagreement raises.
 
-        Under a Tversky with X != 0.5 the shape and color channels have
-        different ceilings, so `mixing` stops weighting comparable quantities.
-        That is an open design question; reporting a number anyway would answer
-        it by accident.
+        Reconciling them silently would hand the caller whichever of the two
+        they did not mean, with scores that look entirely reasonable.
         """
         from roshambo3.backend import cpu
-        panel = _panel()
-        with pytest.raises(ValueError, match="shape-only"):
-            cpu.score_pairs(similarity="tversky", tversky_weight=0.5,
-                            color=True, mixing=0.5, **panel)
+        from roshambo3.backend.spec import ColorMode
+        for kwargs in (dict(color=False, color_mode=ColorMode.COMBO_OPTIMAL),
+                       dict(color=True, color_mode=ColorMode.SHAPE_ONLY)):
+            with pytest.raises(ValueError, match="contradicts"):
+                cpu.score_pairs(**kwargs, **_panel())
+
+
+class TestTheColorModeVocabulary:
+    """Three states, named once.
+
+    `(color: bool, ColorPlacement)` spans them across two fields, and
+    `reference.color` spells them as strings. ColorMode is the single value;
+    these pin that the spellings cannot drift apart.
+    """
+
+    def test_the_enum_values_are_the_oracle_strings(self):
+        from roshambo3.backend.spec import ColorMode
+        from roshambo3.reference import color as oracle
+        assert ColorMode.SHAPE_ONLY.value == oracle.MODE_SHAPE_ONLY
+        assert (ColorMode.RESCORE_AT_POSE.value
+                == oracle.MODE_SHAPE_POSE_COLOR_RESCORE)
+        assert ColorMode.COMBO_OPTIMAL.value == oracle.MODE_COMBO_OPTIMAL
+
+    @pytest.mark.parametrize("color,placement,expected", [
+        (False, "AT_POSE", "SHAPE_ONLY"),
+        (False, "IN_GRADIENT", "SHAPE_ONLY"),
+        (True, "AT_POSE", "RESCORE_AT_POSE"),
+        (True, "IN_GRADIENT", "COMBO_OPTIMAL"),
+    ])
+    def test_the_two_fields_map_onto_the_three_states(self, color, placement,
+                                                      expected):
+        from roshambo3.backend.spec import ColorMode, ColorPlacement
+        got = ColorMode.of(color, getattr(ColorPlacement, placement))
+        assert got.name == expected
+        assert got.scores_color == color
+
+    def test_screen_config_reports_its_mode(self):
+        from roshambo3.backend.spec import ColorMode, ColorPlacement
+        from roshambo3.engine.config import ScreenConfig
+        assert ScreenConfig().color_mode is ColorMode.SHAPE_ONLY
+        assert ScreenConfig(color=True).color_mode is ColorMode.RESCORE_AT_POSE
+        assert ScreenConfig(
+            color=True, color_placement=ColorPlacement.IN_GRADIENT
+        ).color_mode is ColorMode.COMBO_OPTIMAL
+
+
+class TestColorAndCombinationHonourTheSimilarity:
+    """Every ratio column, in both color modes.
+
+    The bug this pins is silent: the mode 2 rescore open-codes its own ratio,
+    so an earlier version of this work reported a Tversky shape score in
+    column 1 and a Tanimoto color score in column 2, with column 0 blending
+    the two. Nothing raises; the numbers just stop meaning anything.
+    """
+
+    @pytest.mark.parametrize("mode_name", ["RESCORE_AT_POSE", "COMBO_OPTIMAL"])
+    @pytest.mark.parametrize("x", [0.0, 0.5, 1.0])
+    def test_all_three_ratio_columns_follow_the_similarity(self, mode_name, x):
+        import numpy as np
+        from roshambo3.backend import cpu
+        from roshambo3.backend.spec import ColorMode
+        panel = _color_panel()
+        common = dict(color=True, mixing=0.5, steps=25, start_mode=1,
+                      color_mode=getattr(ColorMode, mode_name), **panel)
+        got = cpu.score_pairs(similarity="tversky", tversky_weight=x, **common)
+        c = S.coefficients("tversky", x)
+        ts = np.array([S.evaluate(float(r[OVERLAP]), float(r[SELF_Q]),
+                                  float(r[SELF_L]), c) for r in got])
+        tc = np.array([S.evaluate(float(r[4]), float(r[7]), float(r[8]), c)
+                       for r in got])
+        for col, want in ((TAN_SHAPE, ts), (2, tc),
+                          (TAN_COMBO, 0.5 * ts + 0.5 * tc)):
+            tol = 32 * np.spacing(
+                np.maximum(np.abs(want), 1e-30).astype(np.float32))
+            assert np.all(np.abs(got[:, col].astype(np.float64) - want) <= tol)

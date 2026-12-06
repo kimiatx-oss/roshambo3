@@ -1411,13 +1411,32 @@ def score_pairs(
     from ..reference.color import (MODE_SHAPE_ONLY,
                                    MODE_SHAPE_POSE_COLOR_RESCORE,
                                    MODE_COMBO_OPTIMAL)
-    if color_mode is None:
-        color_mode = (MODE_SHAPE_POSE_COLOR_RESCORE if color
-                      else MODE_SHAPE_ONLY)
-    if color_mode not in (MODE_SHAPE_ONLY, MODE_SHAPE_POSE_COLOR_RESCORE,
-                          MODE_COMBO_OPTIMAL):
+    # `color_mode` may be a ColorMode, or its string value for the callers and
+    # fixtures that predate the enum. One vocabulary, two spellings.
+    from .spec import ColorMode
+    if isinstance(color_mode, ColorMode):
+        color_mode = color_mode.value
+    if color_mode is not None and color_mode not in (
+            MODE_SHAPE_ONLY, MODE_SHAPE_POSE_COLOR_RESCORE,
+            MODE_COMBO_OPTIMAL):
         raise NotImplementedError(
             f"CPU color mode {color_mode!r} is not implemented")
+    if color_mode is None:
+        # `color=True` alone means mode 2, and it is worth being loud about
+        # that: mode 3 is the one where color steers the pose, and a caller who
+        # wanted it gets color rescored at a pose chosen without color, with
+        # scores that look entirely reasonable. Stated here rather than left in
+        # the default, because this line is where it happens.
+        color_mode = (MODE_SHAPE_POSE_COLOR_RESCORE if color
+                      else MODE_SHAPE_ONLY)
+    elif bool(color) != (color_mode != MODE_SHAPE_ONLY):
+        # Refused, not reconciled. `color` and `color_mode` encode the same
+        # thing, so a disagreement is a caller who believes one of them and is
+        # about to get the other.
+        raise ValueError(
+            f"color={color!r} contradicts color_mode={color_mode!r}: "
+            f"{'a color mode needs color=True' if color_mode != MODE_SHAPE_ONLY else 'color=True needs a color mode'}. "
+            "They name one choice; see roshambo3.backend.spec.ColorMode.")
     if not 0.0 <= float(mixing) <= 1.0:
         raise ValueError("mixing must be in [0, 1]")
     thread_count = _thread_count(threads)

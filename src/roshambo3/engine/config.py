@@ -18,7 +18,7 @@ import os
 from dataclasses import dataclass, field
 from typing import Mapping, Optional
 
-from ..backend.spec import (ColorLoop, ColorPlacement, CoordResidency, PoseSearch,
+from ..backend.spec import (ColorLoop, ColorMode, ColorPlacement, CoordResidency, PoseSearch,
                             STAGED_ELEMENT_BYTES, STAGED_PLANES, UpdateLanes,
                             UpdateRule, analytic_block_shared_bytes, carveout_for)
 from ..optimizer import resolve_optimizer_settings
@@ -699,6 +699,17 @@ class ScreenConfig:
     Engine uses exact TopK/MoleculeTopK/HostTopK objects as result requests,
     without preparing their sink state. Dense/callback sinks are unsupported.
     """
+
+    @property
+    def color_mode(self) -> ColorMode:
+        """Which of the three color modes this config names.
+
+        ``color`` and ``color_placement`` encode three states across two
+        fields; this is the single value they add up to, so callers ask once
+        rather than re-deriving the combination. See
+        :class:`roshambo3.backend.spec.ColorMode`.
+        """
+        return ColorMode.of(bool(self.color), self.color_placement)
 
     def resolved_optimizer(self) -> dict:
         """Resolve steps/lr_t through the steps/lr_t coupling, or raise."""
