@@ -45,6 +45,38 @@ inline float similarity_ratio(const Similarity& s, float c, float a, float b) {
     return (den > 0.0f) ? (c / den) : 0.0f;
 }
 
+//: The float64 twin, for the combination scorer, whose ratios and gradient
+//: weights are computed in double and stored as float.
+inline double similarity_ratio(const Similarity& s, double c, double a,
+                               double b) {
+    const double den = s.tanimoto ? (a + b - c)
+                                  : (double(s.wa) * a + double(s.wb) * b +
+                                     double(s.wc) * c);
+    return den > 0.0 ? c / den : 0.0;
+}
+
+//: dT/dC, the weight each channel's raw overlap derivative carries into the
+//: mixed descent direction.
+//
+// For T = C / (wa*A + wb*B + wc*C),
+//
+//     dT/dC = (wa*A + wb*B) / den^2
+//
+// which is the Tanimoto's familiar (A + B) / (A + B - C)^2 at (1, 1, -1), and
+// collapses to 1/den for any Tversky, whose wc is zero -- a quantity that does
+// not move with the pose, so under a Tversky this weight is a per-pair
+// constant rather than something the optimizer has to re-evaluate each step.
+// Guarded exactly as the ratio is, and for the same reason.
+inline double similarity_weight(const Similarity& s, double c, double a,
+                                double b) {
+    const double wa = s.tanimoto ? 1.0 : double(s.wa);
+    const double wb = s.tanimoto ? 1.0 : double(s.wb);
+    const double den = s.tanimoto ? (a + b - c)
+                                  : (wa * a + wb * b + double(s.wc) * c);
+    if (!(den > 0.0)) return 0.0;
+    return (wa * a + wb * b) / (den * den);
+}
+
 }  // namespace cpu
 }  // namespace r3
 

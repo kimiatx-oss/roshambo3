@@ -956,10 +956,6 @@ class Engine:
         if not 0.0 <= float(config.mixing) <= 1.0:
             raise ValueError("mixing must be in [0, 1]")
         _similarity.validate(config.similarity, config.tversky_weight)
-        if config.similarity != _similarity.TANIMOTO and bool(config.color):
-            raise ValueError(
-                f"similarity={config.similarity!r} is shape-only for now and "
-                "cannot be combined with color scoring")
         scalar_shape = (shape_backend, shape_grain, int(shape_width)) == (
             "scalar_analytic", "scalar", 1)
         retained_field_shape = (

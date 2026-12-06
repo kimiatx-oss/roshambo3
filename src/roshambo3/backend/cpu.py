@@ -1536,18 +1536,18 @@ def score_pairs(
     _similarity.validate(similarity, tversky_weight)
     similarity_coefficients = _similarity.coefficients(similarity,
                                                        tversky_weight)
-    if similarity != _similarity.TANIMOTO and use_color:
-        # Refused, not silently ignored: the combination score blends two
-        # channel ratios, and under a Tversky with X != 0.5 the two channels
-        # have different ceilings, so `mixing` stops weighting comparable
-        # quantities. That is a real design question (per-channel weights?
-        # what does mixing mean?) and it is deferred, not answered by
-        # reporting a number anyway.
-        raise ValueError(
-            f"similarity={similarity!r} is shape-only for now; it is not "
-            "defined for color or combination scoring, where the blend "
-            "weight would no longer combine comparable quantities. Use "
-            "color=False, or similarity='tanimoto'.")
+    # Color and combination scoring honour the similarity too. `mixing` keeps
+    # its meaning: it blends the two channels' ratios exactly as before. Both
+    # channels share one X, and both are then "C over a weighted mix of the two
+    # self-overlaps" -- at X=1, both read as "fraction of the QUERY covered",
+    # for shape and for pharmacophores respectively.
+    #
+    # What does change is that each channel's per-pair attainable range depends
+    # on that channel's own A/B ratio, and shape and color ratios differ. That
+    # is already true under the Tanimoto, whose per-pair maximum also varies
+    # with A/B; a Tversky away from X=0.5 widens it and lets it exceed 1. So
+    # `mixing` may need retuning per X, which is a documentation matter rather
+    # than a reason to refuse.
     # Color grains: 0 is the unchanged scalar path; 11 runs eight independent
     # AVX2 conformer lanes; 16 maps each pair's four standard starts to
     # independent start lanes, two pairs per eight-lane block. Both vector
@@ -1841,7 +1841,15 @@ def score_pairs(
                 (worker_topk_sink if worker_topk_sink is not None else row_sink),
                 worker_topk_sink is None and not row_sink_only,
                 library_self_timing is not None, bool(factor_canonical_torque),
-                optimizer_exp_mode, bool(canonical_color_kernel), native_final_start_policy)
+                optimizer_exp_mode, bool(canonical_color_kernel), native_final_start_policy,
+                # By keyword, through the combo entry point's kwargs tail, not
+                # as positional slot 45: that list is mostly floats and bools,
+                # where a misordering type-checks and shifts a score silently.
+                # Omitted entirely for the default so the shipped path is
+                # unchanged.
+                **({} if similarity == _similarity.TANIMOTO else
+                   {"similarity_coefficients":
+                    [float(c) for c in similarity_coefficients]}))
         except BaseException:
             if worker_topk_sink is not None:
                 worker_topk_sink.discard_after_failure()
@@ -1887,7 +1895,13 @@ def score_pairs(
             with_phase_timers, False, color_grain, None,
             (prepared_library.color_values
              if prepared_library is not None and prepared_library.color_prepared
-             else None))
+             else None),
+            # The rescore reports a ratio too, so it must know which similarity
+            # that ratio is -- otherwise a Tversky run would carry a Tversky
+            # shape score in column 1 and a Tanimoto color score in column 2.
+            **({} if similarity == _similarity.TANIMOTO else
+               {"similarity_coefficients":
+                [float(c) for c in similarity_coefficients]}))
         if stats is not None:
             stats = dict(stats)
             for name, value in color_stats.items():

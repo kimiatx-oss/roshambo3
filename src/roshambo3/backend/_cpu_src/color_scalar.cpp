@@ -72,7 +72,9 @@
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
+#include <array>
 #include "final_selection_policy.hpp"
+#include "similarity.hpp"
 
 #include <atomic>
 #include <algorithm>
@@ -1320,12 +1322,10 @@ py::dict color_arm_stamp(int grain) {
 // Combo weighting: the reported score and the direction that ascends it.
 // =========================================================================
 //
-// Tanimoto V_AB / (V_AA + V_BB - V_AB), defined as 0 when the denominator is
-// not positive (two empty color sides give 0/0).
-double tanimoto(double cross, double self_a, double self_b) {
-    const double den = self_a + self_b - cross;
-    return den > 0.0 ? cross / den : 0.0;
-}
+// The reported ratio and its derivative both come from similarity.hpp, which
+// is the single definition of what a similarity IS here: three denominator
+// coefficients, Tanimoto at (1, 1, -1). The local `tanimoto` helper this file
+// used to carry was that same expression with the coefficients baked in.
 
 // channel_weight is dT/dV_AB for T = V_AB / (V_AA + V_BB - V_AB), guarded like
 // tanimoto:
@@ -1335,10 +1335,9 @@ double tanimoto(double cross, double self_a, double self_b) {
 // The two independent dT/dV weights. get_gradient(..., gnorm=1) and
 // color_value_gradient both return RAW negative overlap derivatives in the
 // same six pose coordinates, so there is no hidden legacy 1/(AA+BB) factor.
-double channel_weight(double cross, double self_a, double self_b) {
-    const double sum = self_a + self_b;
-    const double den = sum - cross;
-    return den > 0.0 ? sum / (den * den) : 0.0;
+double channel_weight(const Similarity& sim, double cross, double self_a,
+                      double self_b) {
+    return similarity_weight(sim, cross, self_a, self_b);
 }
 
 // Descent direction of the reported combo score T_combo = (1 - mixing) *
@@ -1349,9 +1348,9 @@ double channel_weight(double cross, double self_a, double self_b) {
 void mixed_descent(const float shape_g[7], float shape_cross, float shape_aa,
                    float shape_bb, const ColorEvaluation& color,
                    double color_aa, double color_bb, float mixing,
-                   float out[7]) {
-    const double ws = channel_weight(shape_cross, shape_aa, shape_bb);
-    const double wc = channel_weight(color.value, color_aa, color_bb);
+                   float out[7], const Similarity& sim = Similarity{}) {
+    const double ws = channel_weight(sim, shape_cross, shape_aa, shape_bb);
+    const double wc = channel_weight(sim, color.value, color_aa, color_bb);
     out[0] = 0.0f;
     for (int k = 1; k < 7; ++k)
         out[k] = float((1.0 - mixing) * ws * shape_g[k] +
@@ -2519,8 +2518,35 @@ py::tuple optimize_scalar_combo(
     std::shared_ptr<ComboRowSink> row_sink, bool return_dense,
     bool with_library_self_timers, bool factor_canonical_torque,
     const std::string& optimizer_exp_mode, bool canonical_color_kernel,
-    const std::string& final_start_policy) {
+    const std::string& final_start_policy,
+    // Optional knobs by name, the design interface.cpp already uses for its
+    // three shape entry points. A new scoring knob rides here rather than
+    // becoming positional slot 45 of a list that is mostly floats and bools,
+    // where a misordering type-checks and shifts a score silently. Unknown
+    // keys are refused, not ignored: an ignored knob is a silent wrong answer.
+    const py::kwargs& kw) {
     const bool winner_policy = resolve_final_start_policy(final_start_policy);
+
+    // Which similarity the reported ratios are, and which derivative the mixed
+    // descent direction weights each channel by. Absent means the shipped
+    // Tanimoto, whose literal expression similarity.hpp preserves.
+    Similarity sim;
+    for (auto item : kw) {
+        const auto key = item.first.cast<std::string>();
+        if (key != "similarity_coefficients")
+            throw std::invalid_argument(
+                "optimize_scalar_combo does not know the knob '" + key +
+                "'. Refused rather than ignored: an ignored knob is a silent "
+                "wrong answer.");
+    }
+    if (kw.contains("similarity_coefficients") &&
+        !kw["similarity_coefficients"].is_none()) {
+        const auto w = kw["similarity_coefficients"].cast<std::array<double, 3>>();
+        sim.wa = float(w[0]);
+        sim.wb = float(w[1]);
+        sim.wc = float(w[2]);
+        sim.tanimoto = (w[0] == 1.0 && w[1] == 1.0 && w[2] == -1.0);
+    }
     const auto requested_exponential =
         parse_optimizer_exp_mode(optimizer_exp_mode);
     bool unclamped_is_safe = false;
@@ -3339,8 +3365,8 @@ py::tuple optimize_scalar_combo(
         float* o = mutable_row(worker, row);
         for (int k = 0; k < N_SCORE_COLUMNS; ++k)
             o[k] = 0.0f;
-        o[1] = float(tanimoto(sab, saa[ai], sbb[bi]));
-        o[2] = float(tanimoto(cab, caa[ai], cbb[bi]));
+        o[1] = float(similarity_ratio(sim, sab, saa[ai], sbb[bi]));
+        o[2] = float(similarity_ratio(sim, cab, caa[ai], cbb[bi]));
         o[0] = (1.0f - mixing) * o[1] + mixing * o[2];
         o[3] = SHAPE_PREFACTOR * sab;
         o[4] = float(cab);
@@ -3371,8 +3397,8 @@ py::tuple optimize_scalar_combo(
         float* o = mutable_row(worker, row);
         for (int k = 0; k < N_SCORE_COLUMNS; ++k)
             o[k] = 0.0f;
-        o[1] = float(tanimoto(sab, saa[ai], sbb[bi]));
-        o[2] = float(tanimoto(cab, caa[ai], cbb[bi]));
+        o[1] = float(similarity_ratio(sim, sab, saa[ai], sbb[bi]));
+        o[2] = float(similarity_ratio(sim, cab, caa[ai], cbb[bi]));
         o[0] = (1.0f - mixing) * o[1] + mixing * o[2];
         o[3] = SHAPE_PREFACTOR * sab;
         o[4] = float(cab);
@@ -3874,7 +3900,7 @@ py::tuple optimize_scalar_combo(
                         mixed_descent(gs[lane], sab[lane], saa[ai[lane]],
                                       sbb[bi[lane]], colors[lane],
                                       caa[ai[lane]], cbb[bi[lane]], mixing,
-                                      mixed_g);
+                                      mixed_g, sim);
                         if (with_timers)
                             stats.combo_weighting_s +=
                                 std::chrono::duration<double>(Clock::now() -
@@ -3969,10 +3995,10 @@ py::tuple optimize_scalar_combo(
                         for (int start = 0; start < 4; ++start) {
                             const int lane = pair * 4 + start;
                             const float ts =
-                                float(tanimoto(field_shape[lane], saa[ai[lane]],
+                                float(similarity_ratio(sim, field_shape[lane], saa[ai[lane]],
                                                sbb[bi[lane]]));
                             const float tc =
-                                float(tanimoto(final_search_color[lane].value,
+                                float(similarity_ratio(sim, final_search_color[lane].value,
                                                caa[ai[lane]], cbb[bi[lane]]));
                             const float objective =
                                 (1.0f - mixing) * ts + mixing * tc;
@@ -4219,9 +4245,9 @@ py::tuple optimize_scalar_combo(
                                 .count();
                     if (with_census) ++stats.color_per_start_final_evaluations;
                     const float ts = float(
-                        tanimoto(shape_cross, saa[ai[lane]], sbb[bi[lane]]));
+                        similarity_ratio(sim, shape_cross, saa[ai[lane]], sbb[bi[lane]]));
                     const float tc = float(
-                        tanimoto(color_cross, caa[ai[lane]], cbb[bi[lane]]));
+                        similarity_ratio(sim, color_cross, caa[ai[lane]], cbb[bi[lane]]));
                     const float mixed = (1.0f - mixing) * ts + mixing * tc;
                     if (converged_start_is_better(mixed, best_mixed[pair])) {
                         best_mixed[pair] = mixed;
@@ -4572,7 +4598,7 @@ py::tuple optimize_scalar_combo(
                             mixed_descent(gs[lane], sab[lane], saa[ai[lane]],
                                           sbb[bi[lane]], colors[lane],
                                           caa[ai[lane]], cbb[bi[lane]], mixing,
-                                          mixed_g);
+                                          mixed_g, sim);
                             if (with_timers)
                                 stats.combo_weighting_s +=
                                     std::chrono::duration<double>(Clock::now() -
@@ -4659,9 +4685,9 @@ py::tuple optimize_scalar_combo(
                                     .count();
                         if (with_census)
                             ++stats.color_per_start_final_evaluations;
-                        const float ts = float(tanimoto(
+                        const float ts = float(similarity_ratio(sim, 
                             shape_cross, saa[ai[lane]], sbb[bi[lane]]));
-                        const float tc = float(tanimoto(
+                        const float tc = float(similarity_ratio(sim, 
                             color_cross, caa[ai[lane]], cbb[bi[lane]]));
                         const float mixed = (1.0f - mixing) * ts + mixing * tc;
                         if (converged_start_is_better(mixed,
@@ -4893,7 +4919,7 @@ py::tuple optimize_scalar_combo(
                         tick = with_timers ? Clock::now() : Clock::time_point{};
                         float mixed_g[7]{};
                         mixed_descent(gs, sab, saa[ai], sbb[bi], color, caa[ai],
-                                      cbb[bi], mixing, mixed_g);
+                                      cbb[bi], mixing, mixed_g, sim);
                         if (with_timers)
                             stats.combo_weighting_s +=
                                 std::chrono::duration<double>(Clock::now() -
@@ -4965,8 +4991,8 @@ py::tuple optimize_scalar_combo(
                             std::chrono::duration<double>(Clock::now() - tick)
                                 .count();
                     if (with_census) ++stats.color_per_start_final_evaluations;
-                    const float ts = float(tanimoto(sab, saa[ai], sbb[bi]));
-                    const float tc = float(tanimoto(cab, caa[ai], cbb[bi]));
+                    const float ts = float(similarity_ratio(sim, sab, saa[ai], sbb[bi]));
+                    const float tc = float(similarity_ratio(sim, cab, caa[ai], cbb[bi]));
                     const float mixed = (1.0f - mixing) * ts + mixing * tc;
                     if (converged_start_is_better(mixed, best_mixed)) {
                         best_mixed = mixed;
@@ -5627,10 +5653,14 @@ void bind_scalar_color(py::module_& module) {
                 search_values_only ? ColorSearchOutput::ValueOnly
                                    : ColorSearchOutput::ValueAndGradient);
             py::array_t<float> objectives(4);
+            // This diagnostic reports Tanimoto objectives and is not a
+            // similarity-aware entry point; naming the default here keeps it
+            // reporting exactly what it always did.
+            const Similarity sim;
             for (int start = 0; start < 4; ++start) {
-                const float ts = float(tanimoto(
+                const float ts = float(similarity_ratio(sim, 
                     shape_values[start], self.data()[0], self.data()[1]));
-                const float tc = float(tanimoto(
+                const float tc = float(similarity_ratio(sim, 
                     color_values[start].value, self.data()[2], self.data()[3]));
                 objectives.mutable_data()[start] =
                     (1.0f - mixing) * ts + mixing * tc;
@@ -6427,7 +6457,31 @@ void bind_scalar_color(py::module_& module) {
            py::array_t<float, py::array::c_style> shape, float mixing,
            bool with_census, bool with_timers, bool recompute_self,
            int color_grain, py::object prepared_query_self,
-           py::object prepared_library_self) {
+           py::object prepared_library_self,
+           // Optional knobs by name, as elsewhere. The color rescore reports
+           // a ratio too, so it has to know which similarity that ratio is;
+           // otherwise a Tversky run would report Tversky shape in column 1
+           // and a Tanimoto color in column 2.
+           const py::kwargs& kw) {
+            Similarity rescore_sim;
+            for (auto item : kw) {
+                const auto key = item.first.cast<std::string>();
+                if (key != "similarity_coefficients")
+                    throw std::invalid_argument(
+                        "rescore_scalar_color does not know the knob '" + key +
+                        "'. Refused rather than ignored.");
+            }
+            if (kw.contains("similarity_coefficients") &&
+                !kw["similarity_coefficients"].is_none()) {
+                const auto w =
+                    kw["similarity_coefficients"].cast<std::array<double, 3>>();
+                rescore_sim.wa = float(w[0]);
+                rescore_sim.wb = float(w[1]);
+                rescore_sim.wc = float(w[2]);
+                rescore_sim.tanimoto =
+                    (w[0] == 1.0 && w[1] == 1.0 && w[2] == -1.0);
+            }
+
             if (qc.ndim() != 3 || qt.ndim() != 2 ||
                 qt.shape(0) != qc.shape(0) || qt.shape(1) != qc.shape(1))
                 throw std::invalid_argument(
@@ -6583,11 +6637,8 @@ void bind_scalar_color(py::module_& module) {
                                                      ls, ls, nullptr, nullptr)
                                            : lself[size_t(li[row])];
                         cross_terms += batch_terms[lane];
-                        const double denominator = aa + bb - colors[lane].value;
-                        const float tc =
-                            denominator > 0.0
-                                ? float(colors[lane].value / denominator)
-                                : 0.0f;
+                        const float tc = float(similarity_ratio(
+                            rescore_sim, colors[lane].value, aa, bb));
                         o[2] = tc;
                         o[4] = float(colors[lane].value);
                         o[7] = float(aa);
@@ -6628,9 +6679,11 @@ void bind_scalar_color(py::module_& module) {
                                       mat, ls, ls, nullptr, nullptr)
                             : lself[size_t(li[row])];
                     // Write only the color columns (2, 4, 7, 8) and remix
-                    // column 0 from the unchanged shape Tanimoto in column 1.
-                    const double den = aa + bb - ab;
-                    const float tc = den > 0.0 ? float(ab / den) : 0.0f;
+                    // column 0 from the unchanged shape ratio in column 1,
+                    // which the shape pass already wrote under this same
+                    // similarity.
+                    const float tc = float(similarity_ratio(rescore_sim, ab,
+                                                            aa, bb));
                     o[2] = tc;
                     o[4] = float(ab);
                     o[7] = float(aa);

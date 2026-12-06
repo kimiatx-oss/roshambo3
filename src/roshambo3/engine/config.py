@@ -451,11 +451,14 @@ class ScreenConfig:
     similarity: str = "tanimoto"
     """Which similarity the reported ratio is -- see :mod:`roshambo3.similarity`.
 
-    ``"tversky"`` additionally needs :attr:`tversky_weight`. It is shape-only
-    for now and refused together with color, because the combination score
-    blends two channel ratios and a Tversky away from X=0.5 gives the two
-    channels different ceilings, so ``mixing`` would stop weighting comparable
-    quantities.
+    ``"tversky"`` additionally needs :attr:`tversky_weight`, and applies to the
+    color channel and the combination score as well as to shape. ``mixing``
+    keeps its meaning: both channels use the same ``X``, so at ``X=1`` each
+    reads as "fraction of the query covered" -- of its shape, and of its
+    pharmacophores. Each channel's per-pair attainable range does depend on
+    that channel's own ``A/B`` ratio, which is already true of the Tanimoto and
+    which a Tversky away from 0.5 widens, so ``mixing`` may need retuning
+    per ``X``.
 
     Named ``similarity`` and not ``metric``: :mod:`roshambo3.metrics` is the
     evaluation machinery (recall, enrichment, rank agreement) and a second
