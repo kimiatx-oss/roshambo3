@@ -167,6 +167,23 @@ def prep_conformer(coords: np.ndarray,
     return (r - ref.mean(axis=0)) @ principal_axis_rotation(ref).T
 
 
+def conformer_frame(coords: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """The rigid transform :func:`prep_conformer` applies: ``(rotation, translation)``
+    with ``prepared = coords @ rotation.T + translation``.
+
+    ``prep_conformer`` computes ``(coords - centroid) @ R.T``, which is this with
+    ``translation = -centroid @ R.T``. A caller who needs to carry something else
+    (a receptor, a pharmacophore) into a query's prepared frame needs exactly
+    this transform, and ``prep_conformer`` alone does not return it. Agrees with ``prep_conformer`` to rounding (the
+    two evaluate the same affine map in a different order).
+    """
+    ref = np.asarray(coords, dtype=np.float64)
+    if ref.shape[0] == 0:
+        return _EYE3.copy(), np.zeros(3)
+    rotation = principal_axis_rotation(ref)
+    return rotation, -ref.mean(axis=0) @ rotation.T
+
+
 def strip_hydrogens(mol):
     """Remove every hydrogen, isotopes included. **The one definition of what
     "heavy atom" means in this repository.**

@@ -18,6 +18,7 @@ import os
 from dataclasses import dataclass, field
 from typing import Mapping, Optional
 
+from ..penalty import PenaltySpec
 from ..backend.spec import (ColorLoop, ColorPlacement, CoordResidency, PoseSearch,
                             STAGED_ELEMENT_BYTES, STAGED_PLANES, UpdateLanes,
                             UpdateRule, analytic_block_shared_bytes, carveout_for)
@@ -447,6 +448,13 @@ class ScreenConfig:
     color: bool = False
     mixing: float = 0.0
     """0 = shape, 1 = color, in between = a mixed objective."""
+
+    penalty: Optional[PenaltySpec] = None
+    """A repulsive penalty field on the shape channel (``doc/PENALTY_FIELD.md``):
+    the shape overlap becomes ``V_AB - mu * E`` and every shape quantity follows.
+    None, or a spec with ``mu = 0``, is the baseline exactly. Supported by field
+    search on the CPU worker route, on CUDA, and on Metal (unverified on Apple
+    hardware); every other route refuses it by name."""
 
     steps: int = 25
     lr_t: Optional[float] = None

@@ -17,6 +17,8 @@ namespace cpu {
 
 struct Conformer;
 struct SoaConformer;
+struct ShapePenaltyInput;
+struct PenaltyTerm;
 struct ConformerSoA;
 struct LaneBlock;
 
@@ -196,6 +198,15 @@ public:
                  const Conformer& query_reduced) const noexcept;
 
     virtual ShapeEvaluatorStamp stamp() const = 0;
+
+    // The penalty lattice this evaluator merged into its query field, or null
+    // when it carries none (every analytic evaluator, and any field evaluator
+    // prepared without a penalty). The final exact rescore reads it to report
+    // E; the pose search needs nothing, because the merge is already in the
+    // field it samples. doc/PENALTY_FIELD.md.
+    virtual const PenaltyTerm* penalty() const noexcept {
+        return nullptr;
+    }
     virtual void evaluate_one(const ShapePoseRequest& request,
                               ShapeEvaluation& output) const = 0;
     virtual BoundShapeExecution
@@ -238,17 +249,20 @@ make_analytic_shape_evaluator(const ShapeEvaluatorConfig& config,
                               const Conformer& query_reduced,
                               ShapeQueryMetadata metadata = {});
 PreparedShapeEvaluatorHandle
-make_scalar_field_shape_evaluator(const ShapeEvaluatorConfig& config,
-                                  const Conformer& query_reduced,
-                                  ShapeQueryMetadata metadata = {});
+make_scalar_field_shape_evaluator(
+    const ShapeEvaluatorConfig& config, const Conformer& query_reduced,
+    ShapeQueryMetadata metadata = {},
+    std::shared_ptr<const ShapePenaltyInput> penalty = nullptr);
 PreparedShapeEvaluatorHandle
-make_paired_channel_field_shape_evaluator(const ShapeEvaluatorConfig& config,
-                                          const Conformer& query_reduced,
-                                          ShapeQueryMetadata metadata = {});
+make_paired_channel_field_shape_evaluator(
+    const ShapeEvaluatorConfig& config, const Conformer& query_reduced,
+    ShapeQueryMetadata metadata = {},
+    std::shared_ptr<const ShapePenaltyInput> penalty = nullptr);
 PreparedShapeEvaluatorHandle
-make_pipelined_field_shape_evaluator(const ShapeEvaluatorConfig& config,
-                                     const Conformer& query_reduced,
-                                     ShapeQueryMetadata metadata = {});
+make_pipelined_field_shape_evaluator(
+    const ShapeEvaluatorConfig& config, const Conformer& query_reduced,
+    ShapeQueryMetadata metadata = {},
+    std::shared_ptr<const ShapePenaltyInput> penalty = nullptr);
 ShapeLibraryWorkspace
 prepare_analytic_shape_library_workspace(const Conformer& library,
                                          ShapeGrain grain, int width);

@@ -3307,6 +3307,20 @@ py::tuple optimize_scalar_combo(
                              size_t(li[row]), mutable_row(worker, row),
                              size_t(N_SCORE_COLUMNS));
     };
+    // The penalty field's share of the shape overlap for query row `ai` at a
+    // pose: mu * E in reduced overlap units, 0 when the row carries no penalty
+    // (doc/PENALTY_FIELD.md). The search already samples the merged field, so
+    // this is only the EXACT, reported side: every exact shape overlap below
+    // subtracts it, so selection among starts and the written row both see the
+    // penalized overlap, never the stock one.
+    auto penalty_share = [&](size_t ai_row, const Conformer& lib,
+                             const float m[9], const float t[3]) -> float {
+        const PenaltyTerm* term =
+            shape_evaluator_set
+                ? shape_evaluator_set->evaluators[ai_row]->penalty()
+                : nullptr;
+        return term ? term->mu * penalty_overlap_sum(*term, lib, m, t) : 0.0f;
+    };
     // Legacy-pose winner record. Score columns (roshambo3/scores.py): 0 combo
     // Tanimoto, 1 shape Tanimoto, 2 color Tanimoto, 3 shape overlap (with
     // SHAPE_PREFACTOR), 4 color overlap, 5-8 self overlaps (query shape,
@@ -3327,7 +3341,8 @@ py::tuple optimize_scalar_combo(
             m[k] *= COORD_SCALE;
         float tscaled[3] = {best_t[0] * COORD_SCALE, best_t[1] * COORD_SCALE,
                             best_t[2] * COORD_SCALE};
-        const float sab = pair_overlap_at_pose(a, b, m, tscaled, nullptr);
+        const float pen_s = penalty_share(ai, b, m, tscaled);
+        const float sab = pair_overlap_at_pose(a, b, m, tscaled, nullptr) - pen_s;
         const auto posed = pose_color(lv[bi], ls, best_q, best_t);
         const double cab =
             overlap(qv[ai], lv[bi], mat, qs, ls, posed.data(),
@@ -3353,7 +3368,7 @@ py::tuple optimize_scalar_combo(
         for (int k = 0; k < 3; ++k)
             o[13 + k] = best_t[k];
         o[16] = 1.0f;
-        o[R3_COL_PENALTY_OVERLAP] = 0.0f;
+        o[R3_COL_PENALTY_OVERLAP] = SHAPE_PREFACTOR * pen_s;
         if (with_census) winners[row] = best_start;
         emit_final_row(worker, row);
     };
@@ -3366,7 +3381,8 @@ py::tuple optimize_scalar_combo(
     // quaternion.
     auto write_winner_shared = [&](int worker, size_t row, size_t ai, size_t bi,
                                    const PreparedReducedPose& pose,
-                                   int best_start, float sab, double cab) {
+                                   int best_start, float sab, double cab,
+                                   float pen_s = 0.0f) {
         if (!shared_pose_mode)
             throw std::invalid_argument("shared winner lacks prepared pose");
         float* o = mutable_row(worker, row);
@@ -3386,7 +3402,7 @@ py::tuple optimize_scalar_combo(
         for (int k = 0; k < 3; ++k)
             o[13 + k] = pose.translation[k] / COORD_SCALE;
         o[16] = 1.0f;
-        o[R3_COL_PENALTY_OVERLAP] = 0.0f;
+        o[R3_COL_PENALTY_OVERLAP] = SHAPE_PREFACTOR * pen_s;
         if (with_census) winners[row] = best_start;
         emit_final_row(worker, row);
     };
@@ -4013,9 +4029,12 @@ py::tuple optimize_scalar_combo(
                         const auto final_tick =
                             with_timers ? Clock::now() : Clock::time_point{};
                         const auto& pose = final_poses[winner];
+                        const float pen_s =
+                            penalty_share(ai[winner], shape_b[winner],
+                                          pose.matrix, pose.translation);
                         const float sab = pair_overlap_at_pose(
                             shape_a[winner], shape_b[winner], pose.matrix,
-                            pose.translation, nullptr);
+                            pose.translation, nullptr) - pen_s;
                         const double cab =
                             score_exact_final_color(
                                 shared_pose_queries
@@ -4042,7 +4061,7 @@ py::tuple optimize_scalar_combo(
                         // winner % 4 is the winning lane's start index.
                         write_winner_shared(worker, row[winner], ai[winner],
                                             bi[winner], pose, winner % 4, sab,
-                                            cab);
+                                            cab, pen_s);
                     }
                     return;
                 }
@@ -4054,6 +4073,7 @@ py::tuple optimize_scalar_combo(
                 float best_t[2][3]{};
                 PreparedReducedPose best_pose[2]{};
                 float best_shape_cross[2]{};
+                float best_pen_cross[2]{};
                 double best_color_cross[2]{};
                 int best_start[2]{};
                 for (int pair = 0; pair < block.n_pairs; ++pair) {
@@ -4177,7 +4197,7 @@ py::tuple optimize_scalar_combo(
                         shared_pose_mode ? final_pose.matrix : m;
                     const float* final_translation =
                         shared_pose_mode ? final_pose.translation : treport;
-                    const float shape_cross =
+                    const float shape_cross_raw =
 #if R3_FINAL_RESCORE_MODE != 0
                         shared_pose_mode
                             ? final_cross[lane].shape
@@ -4186,6 +4206,11 @@ py::tuple optimize_scalar_combo(
                             pair_overlap_at_pose(shape_a[lane], shape_b[lane],
                                                  final_matrix,
                                                  final_translation, nullptr);
+                    // The penalized overlap is what selection and the row see.
+                    const float pen_cross =
+                        penalty_share(ai[lane], shape_b[lane], final_matrix,
+                                      final_translation);
+                    const float shape_cross = shape_cross_raw - pen_cross;
                     if (with_census) ++stats.analytic_final_shape_evaluations;
                     double color_cross = 0.0;
                     if (shared_pose_mode) {
@@ -4231,6 +4256,7 @@ py::tuple optimize_scalar_combo(
                         if (shared_pose_mode) {
                             best_pose[pair] = final_pose;
                             best_shape_cross[pair] = shape_cross;
+                            best_pen_cross[pair] = pen_cross;
                             best_color_cross[pair] = color_cross;
                         } else {
                             for (int k = 0; k < 4; ++k)
@@ -4246,7 +4272,8 @@ py::tuple optimize_scalar_combo(
                         write_winner_shared(
                             worker, row[lane], ai[lane], bi[lane],
                             best_pose[pair], best_start[pair],
-                            best_shape_cross[pair], best_color_cross[pair]);
+                            best_shape_cross[pair], best_color_cross[pair],
+                            best_pen_cross[pair]);
                     else
                         write_winner(worker, row[lane], ai[lane], bi[lane],
                                      shape_a[lane], shape_b[lane], best_q[pair],
@@ -4336,6 +4363,7 @@ py::tuple optimize_scalar_combo(
                 float best_t[COLOR_CONFORMER_LANES][3]{};
                 PreparedReducedPose best_pose[COLOR_CONFORMER_LANES]{};
                 float best_shape_cross[COLOR_CONFORMER_LANES]{};
+                float best_pen_cross[COLOR_CONFORMER_LANES]{};
                 double best_color_cross[COLOR_CONFORMER_LANES]{};
                 int best_start[COLOR_CONFORMER_LANES]{};
                 auto& exact_scratch = worker_scratch.exact_final;
@@ -4623,9 +4651,14 @@ py::tuple optimize_scalar_combo(
                             shared_pose_mode ? final_pose.matrix : m;
                         const float* final_translation =
                             shared_pose_mode ? final_pose.translation : treport;
-                        const float shape_cross = pair_overlap_at_pose(
-                            shape_a[lane], shape_b[lane], final_matrix,
-                            final_translation, nullptr);
+                        const float pen_cross =
+                            penalty_share(ai[lane], shape_b[lane], final_matrix,
+                                          final_translation);
+                        const float shape_cross =
+                            pair_overlap_at_pose(shape_a[lane], shape_b[lane],
+                                                 final_matrix,
+                                                 final_translation, nullptr) -
+                            pen_cross;
                         double color_cross = 0.0;
                         if (shared_pose_mode) {
                             color_cross =
@@ -4673,6 +4706,7 @@ py::tuple optimize_scalar_combo(
                             if (shared_pose_mode) {
                                 best_pose[lane] = final_pose;
                                 best_shape_cross[lane] = shape_cross;
+                                best_pen_cross[lane] = pen_cross;
                                 best_color_cross[lane] = color_cross;
                             } else {
                                 for (int k = 0; k < 4; ++k)
@@ -4688,7 +4722,8 @@ py::tuple optimize_scalar_combo(
                         write_winner_shared(
                             worker, row[lane], ai[lane], bi[lane],
                             best_pose[lane], best_start[lane],
-                            best_shape_cross[lane], best_color_cross[lane]);
+                            best_shape_cross[lane], best_color_cross[lane],
+                            best_pen_cross[lane]);
                     else
                         write_winner(worker, row[lane], ai[lane], bi[lane],
                                      shape_a[lane], shape_b[lane], best_q[lane],
@@ -4754,6 +4789,7 @@ py::tuple optimize_scalar_combo(
                 float best_q[4] = {1, 0, 0, 0}, best_t[3] = {0, 0, 0};
                 PreparedReducedPose best_prepared_pose;
                 float best_shape_cross = 0.0f;
+                float best_pen_cross = 0.0f;
                 double best_color_cross = 0.0;
                 int best_start = 0;
                 ExactFinalScratch& exact_scratch =
@@ -4936,8 +4972,10 @@ py::tuple optimize_scalar_combo(
                         shared_pose_mode ? final_pose.matrix : m;
                     const float* final_translation =
                         shared_pose_mode ? final_pose.translation : treport;
+                    const float pen_s =
+                        penalty_share(ai, b, final_matrix, final_translation);
                     const float sab = pair_overlap_at_pose(
-                        a, b, final_matrix, final_translation, nullptr);
+                        a, b, final_matrix, final_translation, nullptr) - pen_s;
                     double cab = 0.0;
                     if (shared_pose_mode) {
                         uint64_t exact_terms = 0;
@@ -4976,6 +5014,7 @@ py::tuple optimize_scalar_combo(
                         if (shared_pose_mode) {
                             best_prepared_pose = final_pose;
                             best_shape_cross = sab;
+                            best_pen_cross = pen_s;
                             best_color_cross = cab;
                         } else {
                             for (int k = 0; k < 4; ++k)
@@ -4988,7 +5027,7 @@ py::tuple optimize_scalar_combo(
                 if (shared_pose_mode)
                     write_winner_shared(worker, row, ai, bi, best_prepared_pose,
                                         best_start, best_shape_cross,
-                                        best_color_cross);
+                                        best_color_cross, best_pen_cross);
                 else
                     write_winner(worker, row, ai, bi, a, b, best_q, best_t,
                                  best_start);
@@ -5524,10 +5563,19 @@ void bind_scalar_color(py::module_& module) {
             Conformer b{xyz.data(), n};
             const auto color = build_color_view_from_counts(
                 library.data(), counts.data(), query->n_features, stride);
-            const float sab = pair_overlap_at_pose(
+            const PenaltyTerm* replay_penalty =
                 query->shape_evaluators->evaluators[size_t(query_row)]
-                    ->query_reduced(),
-                b, pose.matrix, pose.translation, nullptr);
+                    ->penalty();
+            const float sab =
+                pair_overlap_at_pose(
+                    query->shape_evaluators->evaluators[size_t(query_row)]
+                        ->query_reduced(),
+                    b, pose.matrix, pose.translation, nullptr) -
+                (replay_penalty
+                     ? replay_penalty->mu *
+                           penalty_overlap_sum(*replay_penalty, b, pose.matrix,
+                                               pose.translation)
+                     : 0.0f);
             const double cab =
                 score_exact_final_color(
                     query->reduced_query_colors[size_t(query_row)], color,

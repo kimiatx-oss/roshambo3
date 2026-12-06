@@ -70,6 +70,7 @@
   "test_cpu_numbers_are_graded.py": [],
   "test_cpu_optimizer_exp_modes.py": [],
   "test_cpu_optimizer_exp_unclamped.py": [],
+  "test_cpu_penalty_field.py": [],
   "test_cpu_platform.py": [],
   "test_cpu_port_benchmark.py": [],
   "test_cpu_public_combo_exact_defaults.py": [],
@@ -190,6 +191,7 @@
   "test_metal_cli.py": [],
   "test_metal_kernel_source.py": [],
   "test_metal_quality_diagnosis.py": [],
+  "test_penalty_metal.py": [],
   "test_metrics.py": [],
   "test_molecule_level.py": [],
   "test_numerics.py": [],
@@ -260,6 +262,13 @@
   "test_penalty_column.py": [
     "TestCudaColumn"
   ],
+  "test_penalty_cuda.py": [
+    "*"
+  ],
+  "test_penalty_engine.py": [],
+  "test_penalty_query_frames.py": [],
+  "test_penalty_reference.py": [],
+  "test_penalty_refusals.py": [],
   "test_pharmacophore.py": [],
   "test_planar_tile_cuda.py": [
     "*"

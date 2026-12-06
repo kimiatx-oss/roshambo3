@@ -2082,7 +2082,8 @@ template <bool EDGE, bool PIPE, int STAGE = 0, bool ALLIN_DISPATCH = false,
 inline PairResult optimize_pair_field_blocked(
     const Conformer& a, const Conformer& b, const Field& f, float s_aa,
     float s_bb, int start_mode, int n_steps, float lr_q, float lr_t_scaled,
-    OpCensus* census, bool winner_only = false, bool want_field_score = false) {
+    OpCensus* census, bool winner_only = false, bool want_field_score = false,
+    const PenaltyTerm* penalty = nullptr) {
     // Transposed once here, outside the step loop, and captured by value so
     // the gradient sees the SoA record rather than the AoS one.
     ConformerSoA soa;
@@ -2116,7 +2117,8 @@ inline PairResult optimize_pair_field_blocked(
                 }
                 field_gradient_avx2_reg<EDGE, PIPE, 2>(ff, soa, mm, tt, gn, gg,
                                                        os, cc, cache);
-            });
+            },
+            false, false, penalty);
     } else {
         return optimize_pair_field_with(
             a, b, f, s_aa, s_bb, start_mode, n_steps, lr_q, lr_t_scaled, census,
@@ -2139,7 +2141,7 @@ inline PairResult optimize_pair_field_blocked(
                 field_gradient_avx2_reg<EDGE, PIPE, STAGE, false, GRIDXF>(
                     ff, soa, mm, tt, gn, gg, os, cc);
             },
-            winner_only, want_field_score);
+            winner_only, want_field_score, penalty);
     }
 }
 
@@ -2154,7 +2156,8 @@ inline void optimize_pairs_field_blocked(
     const Conformer& a, const Conformer* const* b, int n_lanes, const Field& f,
     float s_aa, const float* s_bb, int start_mode, int n_steps, float lr_q,
     float lr_t_scaled, OpCensus* census, PairResult* out,
-    bool winner_only = false, bool want_field_score = false) {
+    bool winner_only = false, bool want_field_score = false,
+    const PenaltyTerm* penalty = nullptr) {
     constexpr int LANES = 8;
     // One SoA per lane, transposed once outside the step loop exactly as the
     // scalar path does it -- the batching changes the pose update, not how a
@@ -2177,7 +2180,8 @@ inline void optimize_pairs_field_blocked(
             }
             field_gradient_avx2_reg<EDGE, true, 0, false, true>(
                 f, soa[lane], mm, tt, gn, gg, os, cc);
-        });
+        },
+        penalty);
 }
 
 template <int UNROLL, class Field>

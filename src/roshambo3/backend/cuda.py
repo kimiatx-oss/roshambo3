@@ -128,8 +128,16 @@ def score_pairs(
     call_stats: Optional[dict] = None,
     winning_starts: Optional[np.ndarray] = None,
     start_objectives: Optional[np.ndarray] = None,
+    penalty=None,
 ) -> Optional[np.ndarray]:
     """Score (query row, library row) pairs on one device.
+
+    ``penalty`` is a :class:`roshambo3.penalty.PenaltySpec` (or None): a
+    repulsive term on the shape channel, merged into the query field so the
+    search sees it and subtracted from the exact shape overlap at the winning
+    pose (``doc/PENALTY_FIELD.md``). It needs ``PoseSearch.FIELD`` and the
+    default dispatch cells (the analytic search has no lattice to merge into);
+    ``mu = 0`` is the baseline and launches the ordinary kernels.
 
     ``pair_query_row`` and ``pair_library_row`` are the pair list. Both
     ``None`` means a **dense** launch: every query against every library row,
@@ -699,6 +707,21 @@ def score_pairs(
         # Not zeroed: the copy back overwrites every row the kernel owns.
         v = np.empty((n_pairs, N_SCORE_COLUMNS), dtype=np.float32)
 
+    penalty_rows = None
+    if penalty is not None and penalty.active:
+        if PoseSearch(pose_search) is not PoseSearch.FIELD:
+            raise ValueError(
+                "a penalty field requires PoseSearch.FIELD; the analytic search "
+                "has no lattice to merge it into")
+        if UpdateRule(update_rule) is not UpdateRule.ADAGRAD_EXP:
+            # Refused here, before anything is allocated: the native dispatch
+            # only instantiates the default update rule with a penalty, and
+            # would otherwise refuse after its buffers were already built.
+            raise ValueError(
+                "a penalty field supports only the default ADAGRAD_EXP update "
+                f"rule, got {UpdateRule(update_rule).name}")
+        penalty_rows = penalty.native_rows(qc, qn, field_spacing_a,
+                                           half_field=True)
     stats = (np.zeros(len(_CALL_STATS_FIELDS), dtype=np.int64)
              if call_stats is not None else None)
     ext.optimize_pairs(
@@ -744,6 +767,7 @@ def score_pairs(
         self_overlap_bound_margin=_scores.self_overlap_bound_margin(
             _scores.ROUTE_RECOMPUTE),
         call_stats=stats,
+        penalty=penalty_rows,
         **metadata,
     )
     if call_stats is not None:

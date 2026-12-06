@@ -992,7 +992,8 @@ def prepare_combo_shape_evaluators(
         field_spacing_angstrom: Optional[float] = None,
         field_padding_angstrom: float = 8.0,
         field_storage: str = "fp32",
-        field_interpolation: str = "fp32"):
+        field_interpolation: str = "fp32",
+        penalty=None):
     """Build reusable query-scoped shape evaluators and query field grids.
 
     The handle owns reduced-coordinate snapshots and any query-prepared fields.
@@ -1007,6 +1008,13 @@ def prepare_combo_shape_evaluators(
     native half arithmetic or the conservative finite-difference bound fails.
     Pipelined/library-atom width-eight handles also serve the legacy field
     shape route through ``score_pairs(prepared_query_fields=handle)``.
+
+    ``penalty`` is a :class:`roshambo3.penalty.PenaltySpec` (or None). Its
+    lattice, rendered here at this spacing for each query, is merged into the
+    query field, so the handle searches and reports the penalized shape channel
+    (``doc/PENALTY_FIELD.md``). It needs a field shape backend; the analytic
+    backends have no lattice to merge into and refuse it. ``mu = 0`` is the
+    baseline and builds the ordinary handle.
     """
     from ..numerics import assert_arithmetic_pinned
 
@@ -1021,6 +1029,14 @@ def prepare_combo_shape_evaluators(
     prepare = extension().prepare_combo_shape_evaluators
     args = (qc, qn, backend, grain, int(shape_width),
             spacing, float(field_padding_angstrom))
+    rows = (None if penalty is None
+            else penalty.native_rows(qc, qn, spacing))
+    if rows is not None:
+        if backend in (0, 1):  # ScalarAnalytic, AnalyticSimd
+            raise ValueError(
+                "a penalty field requires a field shape backend; the "
+                "analytic shape backends have no lattice to merge it into")
+        return prepare(*args, storage, interpolation, rows)
     # Keep the new FP32-default Python wrapper compatible with a frozen
     # mainline DSO that predates the optional storage argument. FP16 itself is
     # accepted only by a DSO whose binding implements the storage selector.
@@ -1038,7 +1054,8 @@ def prepare_combo_shared_pose_queries(
         field_padding_angstrom: float = 8.0,
         shape_evaluators: Optional[object] = None,
         field_storage: str = "fp32",
-        field_interpolation: str = "fp32"):
+        field_interpolation: str = "fp32",
+        penalty=None):
     """Own reduced-frame query colors and the matching shape handle.
 
     The returned object is immutable and reusable across calls/threads. It
@@ -1070,7 +1087,7 @@ def prepare_combo_shared_pose_queries(
             shape_width=shape_width, field_spacing_angstrom=spacing,
             field_padding_angstrom=field_padding_angstrom,
             field_storage=field_storage,
-            field_interpolation=field_interpolation)
+            field_interpolation=field_interpolation, penalty=penalty)
     return extension().prepare_combo_shared_pose_queries(
         qc, qt, qn, r, p, shape_evaluators)
 

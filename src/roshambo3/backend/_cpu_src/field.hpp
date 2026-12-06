@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <new>
+#include <string>
 #include <vector>
 
 #if defined(__F16C__)
@@ -600,6 +601,43 @@ inline void sample_field(const FieldNaive32& f, float x, float y, float z,
 namespace r3 {
 namespace cpu {
 
+// --- the penalty term ------------------------------------------------------
+//
+// doc/PENALTY_FIELD.md, and penalty_lattice.hpp for how one is built. A penalty
+// is merged into the query field the search samples; the term below is the
+// penalty lattice alone, kept so the exact rescore can report E.
+
+//: The penalty lattice alone, in the reduced frame, with mu kept beside it.
+struct PenaltyTerm {
+    FieldNaive32 field;  // nodes [W/PREF, grad_u (W/PREF)]; mu not applied
+    float mu = 0.0f;
+    std::string digest;
+};
+
+//: E in reduced overlap units: sum_j W_S(M b_j + t) over the library atoms at
+//: the pose (`m` carries COORD_SCALE, `t` is the reduced-frame translation --
+//: the same arguments pair_overlap_at_pose takes). The penalty subtracted from
+//: the reduced overlap is mu * this; the reported volume is
+//: SHAPE_PREFACTOR * mu * this. Trilinear value channel only; outside the node
+//: box the sampler returns exactly zero.
+static inline float penalty_overlap_sum(const PenaltyTerm& term,
+                                        const Conformer& b, const float m[9],
+                                        const float t[3]) {
+    float e = 0.0f;
+    for (int j = 0; j < b.n_atoms; ++j) {
+        const float bx = b.xyz[3 * j], by = b.xyz[3 * j + 1],
+                    bz = b.xyz[3 * j + 2];
+        const float mbx = m[0] * bx + m[1] * by + m[2] * bz;
+        const float mby = m[3] * bx + m[4] * by + m[5] * bz;
+        const float mbz = m[6] * bx + m[7] * by + m[8] * bz;
+        float v, gx, gy, gz;
+        sample_field(term.field, mbx + t[0], mby + t[1], mbz + t[2], v, gx, gy,
+                     gz);
+        e += v;
+    }
+    return e;
+}
+
 // --- the field-guided pose search -----------------------------------------
 //
 // Structurally `optimize_pair` from score.hpp with ONE substitution: the
@@ -660,12 +698,15 @@ optimize_pair_field_with(const Conformer& a, const Conformer& b, const Field& f,
                          float s_aa, float s_bb, int start_mode, int n_steps,
                          float lr_q, float lr_t_scaled, OpCensus* census,
                          Gradient grad, bool winner_only = false,
-                         bool want_field_score = false) {
+                         bool want_field_score = false,
+                         const PenaltyTerm* penalty = nullptr) {
     PairResult best;
     best.s_aa = s_aa;
     best.s_bb = s_bb;
-    best.tanimoto_shape =
-        winner_only ? -std::numeric_limits<float>::infinity() : -1.0f;
+    // -inf in both policies: a penalized Tanimoto can approach -1, and a start
+    // whose score rounds to exactly the old -1 sentinel would never be taken,
+    // leaving have_start false and a garbage pose.
+    best.tanimoto_shape = -std::numeric_limits<float>::infinity();
     float best_m[9] = {0}, best_t[3] = {0};
     // Explicit, because `best_start` defaults to 0 and every start can be
     // skipped by the signed-permutation check -- in which case best_m is
@@ -685,6 +726,7 @@ optimize_pair_field_with(const Conformer& a, const Conformer& b, const Field& f,
         float t[3] = {0.0f, 0.0f, 0.0f};
         float cache[7] = {0, 0, 0, 0, 0, 0, 0};
         float g[7], s_ab = 0.0f;
+        float pen_s = 0.0f;  // mu * E at this start, reduced units
 
         float m_final[9];
         float s_ab_field = -1.0f;
@@ -713,6 +755,13 @@ optimize_pair_field_with(const Conformer& a, const Conformer& b, const Field& f,
                     // EXACT analytic rescore at the converged pose, identical
                     // to the analytic path's final step.
                     s_ab = pair_overlap_at_pose(a, b, m, t, census);
+                    if (penalty) {
+                        // The reported shape overlap carries the penalty:
+                        // V' = V - mu * E (doc/PENALTY_FIELD.md).
+                        pen_s = penalty->mu *
+                                penalty_overlap_sum(*penalty, b, m, t);
+                        s_ab -= pen_s;
+                    }
                 }
                 break;
             }
@@ -731,6 +780,7 @@ optimize_pair_field_with(const Conformer& a, const Conformer& b, const Field& f,
         if (ts > best.tanimoto_shape) {
             best.tanimoto_shape = ts;
             best.s_ab = sel_ab;
+            best.penalty_s = winner_only ? 0.0f : pen_s;
             best.s_ab_field = s_ab_field;
             best.best_start = n;
             for (int k = 0; k < 9; ++k)
@@ -746,10 +796,19 @@ optimize_pair_field_with(const Conformer& a, const Conformer& b, const Field& f,
         }
         if (census) ++census->starts;
     }
+    // The initial score is -inf so a penalized start that approaches -1 is never
+    // lost to a sentinel; when NO start was taken (every start skipped) the
+    // non-winner policy reports the -1 it always did, not -inf.
+    if (!have_start && !winner_only) best.tanimoto_shape = -1.0f;
     if (winner_only && have_start) {
         // ONE exact rescore, on the survivor only. The reported number is still
         // the exact one; what changed is which start it is computed for.
         best.s_ab = pair_overlap_at_pose(a, b, best_m, best_t, census);
+        if (penalty) {
+            best.penalty_s = penalty->mu * penalty_overlap_sum(*penalty, b,
+                                                               best_m, best_t);
+            best.s_ab -= best.penalty_s;
+        }
         const float den = s_aa + s_bb - best.s_ab;
         best.tanimoto_shape = (den > 0.0f) ? (best.s_ab / den) : 0.0f;
     }
@@ -776,15 +835,14 @@ inline void optimize_pairs_field_with(
     const Conformer& a, const Conformer* const* b, int n_lanes, const Field& f,
     float s_aa, const float* s_bb, int start_mode, int n_steps, float lr_q,
     float lr_t_scaled, OpCensus* census, PairResult* out, bool winner_only,
-    bool want_field_score, GradN grad) {
+    bool want_field_score, GradN grad, const PenaltyTerm* penalty = nullptr) {
     float gnorm[LANES], best_m[LANES][9], best_t[LANES][3];
     bool have_start[LANES];
     for (int p = 0; p < n_lanes; ++p) {
         out[p] = PairResult();
         out[p].s_aa = s_aa;
         out[p].s_bb = s_bb[p];
-        out[p].tanimoto_shape =
-            winner_only ? -std::numeric_limits<float>::infinity() : -1.0f;
+        out[p].tanimoto_shape = -std::numeric_limits<float>::infinity();
         gnorm[p] = 1.0f / (s_aa + s_bb[p]);
         have_start[p] = false;
     }
@@ -804,6 +862,7 @@ inline void optimize_pairs_field_with(
 
         S.reset(n_lanes);
         float s_ab[LANES] = {0}, s_ab_field[LANES], m_final[LANES][9];
+        float pen_s[LANES] = {0};
         for (int p = 0; p < LANES; ++p)
             s_ab_field[p] = -1.0f;
 
@@ -825,8 +884,15 @@ inline void optimize_pairs_field_with(
                         float gtmp[7];
                         grad(p, m, tt, gnorm[p], gtmp, &s_ab_field[p], census);
                     }
-                    if (!winner_only)
+                    if (!winner_only) {
                         s_ab[p] = pair_overlap_at_pose(a, *b[p], m, tt, census);
+                        if (penalty) {
+                            pen_s[p] = penalty->mu *
+                                       penalty_overlap_sum(*penalty, *b[p], m,
+                                                           tt);
+                            s_ab[p] -= pen_s[p];
+                        }
+                    }
                     continue;
                 }
                 float gg[7];
@@ -846,6 +912,7 @@ inline void optimize_pairs_field_with(
             if (ts > out[p].tanimoto_shape) {
                 out[p].tanimoto_shape = ts;
                 out[p].s_ab = sel;
+                out[p].penalty_s = winner_only ? 0.0f : pen_s[p];
                 out[p].s_ab_field = s_ab_field[p];
                 out[p].best_start = n;
                 for (int k = 0; k < 9; ++k)
@@ -863,9 +930,16 @@ inline void optimize_pairs_field_with(
         }
     }
     for (int p = 0; p < n_lanes; ++p) {
+        if (!have_start[p] && !winner_only) out[p].tanimoto_shape = -1.0f;
         if (winner_only && have_start[p]) {
             out[p].s_ab =
                 pair_overlap_at_pose(a, *b[p], best_m[p], best_t[p], census);
+            if (penalty) {
+                out[p].penalty_s =
+                    penalty->mu * penalty_overlap_sum(*penalty, *b[p], best_m[p],
+                                                      best_t[p]);
+                out[p].s_ab -= out[p].penalty_s;
+            }
             const float den = s_aa + s_bb[p] - out[p].s_ab;
             out[p].tanimoto_shape = (den > 0.0f) ? (out[p].s_ab / den) : 0.0f;
         }

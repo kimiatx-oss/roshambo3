@@ -358,6 +358,9 @@ struct PairResult {
     float pose_q[4] = {1.0f, 0.0f, 0.0f, 0.0f};
     float pose_t[3] = {0.0f, 0.0f, 0.0f};
     int best_start = 0;
+    //: mu * E at the winning pose, in reduced overlap units (the penalty field's
+    //: subtracted share of `s_ab`; doc/PENALTY_FIELD.md). Exactly 0 without one.
+    float penalty_s = 0.0f;
 };
 
 // --- the pose search -----------------------------------------------------

@@ -288,6 +288,47 @@ The two search methods can select different poses, scores, and rankings.
 Analytic final scoring removes field approximation from the reported value
 at the selected pose; it does not make the search methods equivalent.
 
+### Penalty fields
+
+A penalty field adds a repulsive term to the shape channel, for example a steric
+wall around a receptor. It is a non-negative function on a lattice in the
+query's frame; the shape overlap becomes `V_AB - mu * sum_j W(x_j)` over the
+library atoms, and columns 1 and 3 report the penalized values with the
+subtracted volume in column 20.
+
+```python
+from roshambo3.engine import ScreenConfig
+from roshambo3.penalty import GaussianWall, PenaltySpec, load_receptor
+
+receptor = load_receptor("pocket.pdb")       # in the ligands' input frame
+spec = PenaltySpec.for_receptor(GaussianWall, receptor, queries, mu=8.0)
+config = ScreenConfig(penalty=spec)
+```
+
+The receptor and the query ligands must share a frame before preparation (for
+example the crystal or docking frame). `queries` remembers each query's
+preparation transform, so `for_receptor` places the wall correctly for every
+query. `mu` is a dimensionless multiplier on the wall; calibrate it against column 20, which reports the volume the wall removed.
+There is no command-line option for this yet; it is set through `ScreenConfig`.
+
+The wall only reaches `pad_a` (12 Å by default, tapering over its last 4 Å) past
+each query's bounding box, and is zero beyond. If the library holds molecules
+much larger than the query, set `pad_a` so that `pad_a - taper_a` covers how far
+their atoms can sit from the query box (roughly the library's largest distance
+from a molecule's centroid, less the query's half-size, plus a few Å), for
+example `PenaltySpec.for_receptor(GaussianWall, receptor, queries, mu=8.0,
+pad_a=20.0)`. Nothing scans the library to choose this for you; see
+[doc/PENALTY_FIELD.md](doc/PENALTY_FIELD.md) section 8.
+
+It works with field search on the CPU worker route and on CUDA, and on Metal
+(implemented but not yet validated on Apple hardware, so it needs
+`ROSHAMBO3_ALLOW_UNVERIFIED_METAL_PENALTY=1`), and is refused by name
+elsewhere (analytic search, the ordinary CPU route). `mu = 0` or
+no penalty is the unpenalized screen exactly. The penalized Tanimoto is not a
+normalized similarity: it can be negative. See
+[doc/PENALTY_FIELD.md](doc/PENALTY_FIELD.md) for the definition, units,
+frames and backend behavior.
+
 ### CPU resources and engine reuse
 
 For supported field configurations, `screen()` automatically uses a native

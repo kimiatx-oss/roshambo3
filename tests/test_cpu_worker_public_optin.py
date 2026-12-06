@@ -131,7 +131,7 @@ def test_native_shape_default_still_matches_explicit_dense_ranking(tmp_path):
 SUPPORTED = {
     "cpu_worker", "color", "mixing", "pose_search", "color_placement",
     "steps", "lr_t", "lr_q", "start_mode", "update_rule", "budget_override",
-    "field_spacing_a", "field_pad_a",
+    "field_spacing_a", "field_pad_a", "penalty",
 }
 
 
