@@ -208,6 +208,9 @@ def _params(
     lrq,
     lrt,
     padding,
+    sim_wa=1.0,
+    sim_wb=1.0,
+    sim_wc=-1.0,
 ):
     return np.concatenate(
         (
@@ -231,6 +234,12 @@ def _params(
             ),
             np.asarray([mixing, lrq, lrt, padding], np.float32).view(np.uint32),
             _u(0),  # Pair-output offset for texture-batched optimizer launches.
+            # Similarity coefficients, appended so every field before them
+            # keeps its offset. This packing and `struct Params` in
+            # kernels.metal are one layout written twice; a field added to one
+            # and not the other is read as garbage rather than refused, so
+            # they change together.
+            np.asarray([sim_wa, sim_wb, sim_wc], np.float32).view(np.uint32),
         )
     )
 
@@ -900,17 +909,10 @@ def score_pairs(
         raise ValueError("invalid start mode or steps")
     if not 0 <= mixing <= 1 or not color and mixing != 0:
         raise ValueError("mixing must be in [0,1] and zero for shape-only")
-    # Refused, not ignored. Metal's kernels still divide by the Tanimoto
-    # denominator, so honouring this argument here would report Tanimotos under
-    # a Tversky-shaped call -- and on the device top-K path it would rank on
-    # the wrong quantity too. CPU and CUDA implement it; Metal is a follow-on.
     from .. import similarity as _similarity
     _similarity.validate(similarity, tversky_weight)
-    if similarity != _similarity.TANIMOTO:
-        raise NotImplementedError(
-            f"the metal backend does not implement similarity={similarity!r}; "
-            "it is available on the cpu and cuda backends. Refused rather "
-            "than silently reporting a Tanimoto.")
+    _sim_wa, _sim_wb, _sim_wc = _similarity.coefficients(similarity,
+                                                         tversky_weight)
     if not all(
         np.isfinite(x) and x > 0 for x in (lr_q, lr_t, field_spacing_a, field_pad_a)
     ):
@@ -972,6 +974,9 @@ def score_pairs(
                 lr_q,
                 lr_t,
                 field_pad_a,
+                _sim_wa,
+                _sim_wb,
+                _sim_wc,
             )
             # Both width and height define interaction eligibility. Standard
             # queries store nonzero off-diagonal widths with zero heights.

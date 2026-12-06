@@ -108,6 +108,10 @@ struct Params {
         texture_query_begin, texture_query_count;
     float mixing, lrq, lrt, padding;
     uint pair_begin;
+    // Similarity coefficients: den = wa*A + wb*B + wc*C, Tanimoto at
+    // (1, 1, -1). Appended, so every field before this keeps its offset and
+    // metal.py's existing packing is unchanged up to the new tail.
+    float sim_wa, sim_wb, sim_wc;
 };
 
 // One field lattice, in the reduced frame. origin_h.xyz is node (0,0,0) and
@@ -276,6 +280,37 @@ float color_value(float3 delta, uint ta, uint tb, device const float* r,
 float tanimoto(float v, float sum) {
     float den = sum - v;
     return den > 0 ? v / den : 0;
+}
+
+// C / (wa*A + wb*B + wc*C), guarded the same way. Takes the two self-overlaps
+// rather than their sum, because a general denominator weights them
+// separately and cannot be recovered from the sum.
+//
+// The shipped Tanimoto keeps the literal expression above: the general form is
+// three multiplies and two adds where that is two operations, a different
+// contraction, and NUMERICS_POLICY section 2 makes an unintended one a
+// declared numerics change.
+float r3_sim_ratio(float v, float a, float b, float wa, float wb, float wc) {
+    if (wa == 1.0f && wb == 1.0f && wc == -1.0f) return tanimoto(v, a + b);
+    float den = wa * a + wb * b + wc * v;
+    return den > 0 ? v / den : 0;
+}
+
+// The residual channel weight, as on CUDA: the gradients reaching this point
+// are already divided by their channel's S_AA + S_BB, so what is applied is
+// dT/dC times that sum. For the Tanimoto that is (sum/den)^2; in general it is
+// (wa*A + wb*B)*sum/den^2, which for ANY Tversky -- whose wc is zero --
+// collapses to sum/den. Not a square: a different shape, not the same
+// expression with other coefficients.
+float r3_sim_weight(float v, float a, float b, float wa, float wb, float wc) {
+    float sum = a + b;
+    if (wa == 1.0f && wb == 1.0f && wc == -1.0f) {
+        float d = sum - v;
+        return d > 0 ? sum * sum / (d * d) : 0;
+    }
+    float num = wa * a + wb * b;
+    float den = num + wc * v;
+    return den > 0 ? num * sum / (den * den) : 0;
 }
 
 // Query self-overlaps (S_AA shape, S_AA color) as float2, one thread per
@@ -581,8 +616,9 @@ float2 exact(uint qr, uint br, float4 pose, float3 t, uint lane,
 void write_score(device float* out, uint row, float4 pose, float3 t, float2 v,
                  float2 aa, float2 bb, constant Params& p) {
     device float* o = out + row * 20;
-    float ts = tanimoto(v.x, aa.x + bb.x),
-          tc = p.color ? tanimoto(v.y, aa.y + bb.y) : 0;
+    float ts = r3_sim_ratio(v.x, aa.x, bb.x, p.sim_wa, p.sim_wb, p.sim_wc),
+          tc = p.color ? r3_sim_ratio(v.y, aa.y, bb.y,
+                                      p.sim_wa, p.sim_wb, p.sim_wc) : 0;
     o[0] = p.color ? (1 - p.mixing) * ts + p.mixing * tc : ts;
     o[1] = ts;
     o[2] = tc;
@@ -791,9 +827,14 @@ void optimize_body(device const float4* q, device const int* types,
             if (step == p.steps) {
                 // Without combo the sum is fixed per pair, so the raw shape
                 // overlap orders starts the same way its Tanimoto would.
-                float key = p.combo ? (1 - p.mixing) * tanimoto(ov.x, sum.x) +
-                                          p.mixing * tanimoto(ov.y, sum.y)
-                                    : ov.x;
+                float key = p.combo
+                    ? (1 - p.mixing) * r3_sim_ratio(ov.x, qs[qr].x, bs[br].x,
+                                                    p.sim_wa, p.sim_wb,
+                                                    p.sim_wc) +
+                          p.mixing * r3_sim_ratio(ov.y, qs[qr].y, bs[br].y,
+                                                  p.sim_wa, p.sim_wb,
+                                                  p.sim_wc)
+                    : ov.x;
                 if (key > best) {
                     best = key;
                     bestq = eff;
@@ -806,10 +847,12 @@ void optimize_body(device const float4* q, device const int* types,
                 cgt = reduce4(cgt);
                 // Turn the S-normalized overlap gradients into the gradient of
                 // the mixed Tanimoto: dT/dV = S / (S - V)^2 for T = V/(S - V).
-                float ds = sum.x - ov.x, dc = sum.y - ov.y;
-                float ws =
-                    ds > 0 ? (1 - p.mixing) * sum.x * sum.x / (ds * ds) : 0;
-                float wc = dc > 0 ? p.mixing * sum.y * sum.y / (dc * dc) : 0;
+                float ws = (1 - p.mixing) *
+                           r3_sim_weight(ov.x, qs[qr].x, bs[br].x,
+                                         p.sim_wa, p.sim_wb, p.sim_wc);
+                float wc = p.mixing *
+                           r3_sim_weight(ov.y, qs[qr].y, bs[br].y,
+                                         p.sim_wa, p.sim_wb, p.sim_wc);
                 gr = ws * gr + wc * cgr;
                 gt = ws * gt + wc * cgt;
             }
