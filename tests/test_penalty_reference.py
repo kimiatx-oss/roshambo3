@@ -439,7 +439,148 @@ def test_concurrent_requests_for_one_lattice_share_one_render():
     assert all(lat is lattices[0] for lat in lattices)
 
 
-from roshambo3.penalty import Receptor, load_receptor  # noqa: E402
+# ------------------------------------------------------------- the hinge wall
+
+from roshambo3.penalty import HingeWall, Receptor, load_receptor  # noqa: E402
+
+
+def _hinge(xyz=None, **kw):
+    xyz = np.zeros((1, 3)) if xyz is None else xyz
+    kw.setdefault("pad_a", 8.0)
+    kw.setdefault("taper_a", 3.0)
+    return HingeWall(xyz, **kw)
+
+
+def test_the_hinge_is_zero_in_contact_and_quadratic_inside_it():
+    wall = _hinge(radii=1.7, probe_radius=1.7, contact_tolerance=0.5, taper_a=0.0)
+    # gap d = dist - 1.7; penetration = 1.2 - d = 2.9 - dist; W = (2.9 - dist)^2
+    dist = np.array([2.9, 3.0, 4.0, 10.0, 2.0, 1.0, 0.5])
+    pts = np.stack([dist, np.zeros_like(dist), np.zeros_like(dist)], axis=1)
+    want = np.where(dist < 2.9, (2.9 - dist) ** 2, 0.0)
+    assert wall.value(pts) == pytest.approx(want, abs=1e-12)
+    # weight and length scale it
+    scaled = _hinge(radii=1.7, taper_a=0.0, weight=3.0, length=2.0)
+    assert scaled.value(pts) == pytest.approx(3.0 * want / 4.0, abs=1e-12)
+
+
+def test_the_hinge_pushes_an_atom_out_and_does_not_flatten_with_depth():
+    wall = _hinge(radii=1.7, taper_a=0.0)
+    pts = np.array([[1.5, 0, 0], [1.0, 0, 0], [0.5, 0, 0]])
+    g = wall.gradient(pts)
+    # ascending W points inward, so descent (the search's direction) points out
+    assert (g[:, 0] < 0).all() and np.allclose(g[:, 1:], 0.0)
+    assert np.abs(g[0, 0]) < np.abs(g[1, 0]) < np.abs(g[2, 0])
+    assert g[2, 0] == pytest.approx(-2.0 * (2.9 - 0.5), rel=1e-12)
+
+
+def test_deep_inside_a_dense_block_the_hinge_still_pushes_and_gaussians_do_not():
+    xs = np.arange(-4.0, 4.0 + 1e-9, 1.5)
+    block = np.array([(x, y, z) for x in xs for y in xs for z in xs])
+    hinge = _hinge(block, radii=1.7, taper_a=0.0)
+    gauss = GaussianWall(block, weights=20.0, beta=0.4, taper_a=0.0)
+    # a point inside the block, off every atom
+    inside = np.array([[0.37, 0.41, -0.29], [0.9, -0.3, 0.2], [-0.5, 0.7, 0.6]])
+    h_force = np.linalg.norm(hinge.gradient(inside), axis=1)
+    g_force = np.linalg.norm(gauss.gradient(inside), axis=1)
+    assert (h_force > 2.0).all()
+    # the Gaussian sum is nearly flat there: its force is a small fraction of its
+    # own peak force scale and of the hinge's
+    assert (g_force < 0.2 * h_force).all()
+
+
+def test_the_soft_minimum_removes_the_kink_where_the_nearest_atom_changes():
+    two = np.array([[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+    hard = _hinge(two, radii=0.5, taper_a=0.0)
+    soft = _hinge(two, radii=0.5, taper_a=0.0, smoothing=0.3)
+    eps = 1e-3
+    pair = np.array([[-eps, 0.4, 0.0], [eps, 0.4, 0.0]])
+    jump_hard = np.linalg.norm(np.diff(hard.gradient(pair), axis=0))
+    jump_soft = np.linalg.norm(np.diff(soft.gradient(pair), axis=0))
+    assert jump_hard > 1.0                      # the nearest atom switches
+    assert jump_soft < 1e-2 * jump_hard         # a smooth blend does not
+
+
+@pytest.mark.parametrize("smoothing", [0.0, 0.3])
+def test_the_hinge_gradient_is_the_gradient_of_its_value(smoothing):
+    rng = np.random.default_rng(4)
+    atoms = rng.uniform(-3.0, 3.0, size=(14, 3))
+    wall = _hinge(atoms, radii=rng.uniform(1.4, 1.9, 14), taper_a=0.0,
+                  smoothing=smoothing, weight=2.0, length=1.5)
+    pts = rng.uniform(-2.5, 2.5, size=(60, 3))
+    live = wall.value(pts) > 1e-3
+    pts = pts[live]
+    assert len(pts) > 20
+    h = 1e-6
+    fd = np.stack([(wall.value(pts + h * e) - wall.value(pts - h * e)) / (2 * h)
+                   for e in np.eye(3)], axis=1)
+    g = wall.gradient(pts)
+    assert np.abs(g - fd).max() < 1e-4 * max(1.0, np.abs(fd).max())
+
+
+@pytest.mark.parametrize("smoothing", [0.0, 0.3])
+def test_the_hinge_lattice_matches_its_analytic_function(smoothing):
+    rng = np.random.default_rng(6)
+    atoms = rng.uniform(-3.0, 3.0, size=(20, 3))
+    wall = _hinge(atoms, radii=1.7, taper_a=0.0, smoothing=smoothing,
+                  pad_a=6.0)
+    lo, hi = np.array([-3.0] * 3), np.array([3.0] * 3)
+    lat = wall.render(lo, hi, 0.2)
+    ax, ay, az = lat.axes()
+    sel = (slice(10, 70), slice(12, 60), slice(15, 65))
+    zz, yy, xx = np.meshgrid(az[sel[0]], ay[sel[1]], ax[sel[2]], indexing="ij")
+    pts = np.stack([xx.ravel(), yy.ravel(), zz.ravel()], axis=1)
+    exact_v, exact_g = wall._evaluate(pts)
+    got_v = lat.values[sel].astype(np.float64).ravel()
+    got_g = lat.gradients[sel].astype(np.float64).reshape(-1, 3)
+    assert got_v == pytest.approx(exact_v, rel=2e-5, abs=2e-5)
+    assert got_g == pytest.approx(exact_g, rel=2e-4, abs=2e-4)
+
+
+def test_the_hinge_taper_zeroes_the_edge_and_the_lattice_is_nonnegative():
+    wall = _hinge(_slab(), radii=1.7, taper_a=3.0)
+    lat = wall.render(*_box(), 0.5)
+    assert lat.boundary_max() == 0.0 and lat.values.max() > 0.0
+    assert np.isfinite(lat.gradients).all()
+
+
+def test_a_substituent_into_a_hinge_wall_costs_more_than_into_solvent():
+    lat = _hinge(_slab(), radii=1.7).render(*_box(), 0.4)
+    anchor = np.array([[0.5, 0.0, 0.0], [1.5, 1.0, 0.0], [1.5, -1.0, 0.0]])
+    solvent = np.vstack([anchor, [[4.0, 0.0, 0.0]]])
+    protein = np.vstack([anchor, [[-3.0, 0.0, 0.0]]])
+    base = ref.penalty_sum(lat, anchor, IDENTITY_Q, ZERO_T)
+    e_solvent = ref.penalty_sum(lat, solvent, IDENTITY_Q, ZERO_T) - base
+    e_protein = ref.penalty_sum(lat, protein, IDENTITY_Q, ZERO_T) - base
+    # one buried atom: penetration about 2 A, so W of order 4-8; solvent is free
+    assert e_protein > 5.0 and e_solvent < 0.5
+    assert e_protein > 20.0 * max(e_solvent, 1e-3)
+
+
+def test_the_hinge_validates_its_parameters_and_names_its_content():
+    for kw in (dict(probe_radius=0.0), dict(contact_tolerance=-0.1),
+               dict(contact_tolerance=2.0), dict(length=0.0),
+               dict(weight=-1.0), dict(smoothing=-0.1), dict(taper_a=99.0),
+               dict(pad_a=0.0), dict(max_nodes=2)):
+        with pytest.raises(ValueError):
+            _hinge(**kw)
+    with pytest.raises(ValueError, match="radii"):
+        _hinge(radii=-1.0)
+    assert _hinge().identity == _hinge().identity
+    assert _hinge(weight=2.0).identity != _hinge().identity
+    assert _hinge(smoothing=0.3).identity != _hinge().identity
+    # a Gaussian and a hinge on the same atoms are different fields
+    assert _hinge(_slab()).identity != _wall(_slab()).identity
+    with pytest.raises(MemoryError, match="max_nodes"):
+        _hinge(max_nodes=1000).render(*_box(), 0.25)
+
+
+def test_hinge_from_receptor_places_the_receptor_in_the_frame():
+    rec = Receptor(_slab(), 1.7)
+    rot = quaternion_matrix(np.array([0.8, 0.3, -0.2, 0.4]))
+    t = np.array([1.0, -2.0, 0.5])
+    placed = HingeWall.from_receptor(rec, (rot, t))
+    assert placed.xyz == pytest.approx(apply_rigid(rec.xyz, rot, t), abs=1e-12)
+    assert placed.identity != HingeWall.from_receptor(rec, (np.eye(3), t)).identity
 
 
 # ------------------------------------------------------------------ receptors

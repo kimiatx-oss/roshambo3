@@ -11,7 +11,7 @@ from rdkit import Chem
 from rdkit.Chem import AllChem
 
 from roshambo3.engine.query import from_arrays, from_rdkit
-from roshambo3.penalty import GaussianWall, PenaltySpec, Receptor
+from roshambo3.penalty import (GaussianWall, HingeWall, PenaltySpec, Receptor)
 
 
 def _mol(smiles, seed):
@@ -58,7 +58,7 @@ def test_a_query_set_without_frames_says_so_and_accepts_them():
 
 
 @pytest.mark.parametrize("producer,kw", [
-    (GaussianWall, dict(beta=0.5, taper_a=0.0))])
+    (HingeWall, dict(taper_a=0.0)), (GaussianWall, dict(beta=0.5, taper_a=0.0))])
 def test_for_receptor_gives_each_query_its_own_field_in_its_own_frame(mols, producer, kw):
     queries = from_rdkit(mols)
     # a receptor that coincides with the FIRST query's heavy atoms, in the
@@ -118,7 +118,7 @@ def test_a_per_query_spec_refuses_a_reordered_query_set(mols):
     PenaltySpec(GaussianWall(receptor.xyz), 1.0).check_queries(swapped)
 
 
-@pytest.mark.parametrize("producer", [GaussianWall])
+@pytest.mark.parametrize("producer", [GaussianWall, HingeWall])
 def test_a_producer_cannot_change_under_its_identity(producer):
     wall = producer(np.array([[0.0, 0.0, 0.0]]))
     before = wall.identity

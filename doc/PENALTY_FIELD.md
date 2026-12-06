@@ -145,10 +145,21 @@ its force vanishes at a source's center, so very deep burial is weakly repelled.
 Rendering truncates each source below `truncation` cubic Angstrom and applies the
 edge taper.
 
-`load_receptor(path)` reads a PDB file (waters excluded by default) into a
-`Receptor(xyz, radii)` with Bondi radii by element; `GaussianWall.from_receptor`
-takes it with a frame. (Radii are not used by the Gaussian wall, which has one
-width, `beta`.)
+`HingeWall(xyz, radii, probe_radius, contact_tolerance, length, weight,
+smoothing, ...)`: a squared hinge on the signed gap `d(x) = min_k(|x - c_k| - r_k)`
+to the receptor's van der Waals surface. A library atom at gap `probe_radius`
+touches the receptor; the penetration is
+`p = max(0, probe_radius - contact_tolerance - d)` and
+`W = weight * (p / length)^2`, with `weight` in cubic Angstrom per library atom.
+It is zero for every atom in ordinary contact or in solvent, grows quadratically
+once an atom is pushed in, and its restoring force keeps growing with depth (no
+plateau), which is the property the Gaussian wall lacks. The hard
+minimum has a kink where the nearest receptor atom changes; `smoothing` replaces
+it with a soft minimum, which matters when the search must move along a ridge.
+The gradient is analytic. All of this lives in the one-time render: backends see
+only the lattice. `load_receptor(path)` reads a PDB file (waters excluded by
+default) into a `Receptor(xyz, radii)` with Bondi radii by element;
+`HingeWall.from_receptor` and `GaussianWall.from_receptor` take it with a frame.
 
 Other producers fit the same interface: they supply value and gradient on the
 lattice. No backend sees the functional form.
@@ -160,9 +171,9 @@ cubic Angstrom per library atom. The score is `V' = V - mu * E`, with `V` and
 `E` in cubic Angstrom, so `mu` scales the cost of every clash and `mu = 0` is the
 unpenalized screen. Reference points for choosing it: one fully overlapped atom
 pair contributes about 20.6 cubic Angstrom to `V`, a 15-heavy-atom ligand has
-`V_AA` of about 640, and a unit-weight Gaussian wall atom sitting on a library
-atom has `W` of 1. Scale `mu` and the wall's `weight` together: their product
-is the volume one fully overlapped clash costs. Calibrate `mu` against column 20 (`penalty_overlap = mu * E`) on a screen of
+`V_AA` of about 640, and a default hinge atom sitting on a receptor atom has `W`
+of 8.4. A `mu` of 4 to 32 therefore makes one such clash cost between about 1.5
+and 13 atom pairs of overlap. Calibrate `mu` against column 20 (`penalty_overlap = mu * E`) on a screen of
 known binders: it is the volume the wall removed from each result.
 
 ## 5. Modes
@@ -265,7 +276,7 @@ the same mean `T'` (0.3400 against 0.3400) and a correlation of 0.99999 over
   engine does not scan the library before a screen, and the corpus does not
   carry the statistic. If you know the library's largest molecule (a property
   filter at preparation time gives it), pass the margin to the producer
-  (`GaussianWall(..., pad_a=...)`, or as a keyword of `PenaltySpec.for_receptor`).
+  (`HingeWall(..., pad_a=...)`, or as a keyword of `PenaltySpec.for_receptor`).
   The cost of a larger `pad_a` is memory and render time, which grow with its
   cube, against the `max_nodes` guard.
 * **mu has an upper bound on CUDA.** The merged search field is half precision;
@@ -273,7 +284,7 @@ the same mean `T'` (0.3400 against 0.3400) and a correlation of 0.99999 over
   half-precision range, leaving room for the query field), and the CUDA route
   refuses a larger weight by name instead of letting nodes round to infinity.
   The CPU falls back to a float32 field instead. Practical weights are orders
-  of magnitude below it (a Gaussian wall of unit weight is 1).
+  of magnitude below it (a default hinge atom on a receptor atom is 8.4).
 * **Receptor radii are Bondi neutral radii by element**, including metal ions
   (calcium 2.31, magnesium 1.73 A), so a ligand atom coordinating a metal at its
   usual 2.0 to 2.4 A pays a small penalty. Pass `radii=` to `load_receptor`, or
@@ -300,9 +311,29 @@ and no-field equal the baseline; shape-only keeps column 0 equal to column 1;
 the denominator never shrinks; `mixing = 1` ignores the penalty; frames
 round-trip.
 
-`tests/test_penalty_query_frames.py`: the recorded frame is the preparation
-transform; a `QuerySet` without frames is refused; per-query fields and count
-checks; a per-query spec is refused for a different set of queries.
+`tests/test_penalty_reference.py` also covers the hinge: zero in contact,
+quadratic push-in, restoring force against depth compared with the Gaussian
+wall, the soft minimum removing the kink, gradient against finite differences,
+lattice versus analytic form, substituent into protein versus solvent, and
+receptor loading. `tests/test_penalty_query_frames.py`: the recorded frame is
+the preparation transform; a `QuerySet` without frames is refused; per-query
+fields and count checks.
+
+`tests/test_penalty_alignment.py` is the end-to-end check that the penalty does
+the right thing, on the CPU worker route and on CUDA with the same assertions. A
+molecule is searched against itself, so the unpenalized answer is known (identity
+pose, Tanimoto 1). A receptor atom is placed exactly on one terminal atom of the
+ligand, given in the ligand's input frame, and a hinge wall is built from it
+with `for_receptor`. The checks: the clash is real (large penalty volume and a
+penalized score far below 1 at the identity pose); the search avoids it (less
+penalty, the clashing atom moved away, penalized Tanimoto above the penalized
+identity pose); the effect is monotone over `mu` of 0, 0.5, 2, 8, 32; an
+independent float64 Nelder-Mead optimizer on the reference objective finds the
+same optimum (0.8409 against the engine's 0.8403 at `mu = 8`); and a wall far
+from the ligand changes nothing. Measured on ibuprofen: at `mu = 8` the
+penalized Tanimoto is 0.840 against 0.794 at the identity pose, with the clashing
+atom moved 0.8 Angstrom; at `mu = 32` it is 0.717 against 0.371, moved 2.0
+Angstrom, and the raw shape Tanimoto falls to 0.785. CPU and CUDA agree.
 
 `tests/penalty_field.cpp` (via `tests/test_cpu_penalty_field.py`): the native
 merge equals the unmerged field minus `mu` times the penalty term to rounding;

@@ -298,10 +298,10 @@ subtracted volume in column 20.
 
 ```python
 from roshambo3.engine import ScreenConfig
-from roshambo3.penalty import GaussianWall, PenaltySpec, load_receptor
+from roshambo3.penalty import HingeWall, PenaltySpec, load_receptor
 
 receptor = load_receptor("pocket.pdb")       # in the ligands' input frame
-spec = PenaltySpec.for_receptor(GaussianWall, receptor, queries, mu=8.0)
+spec = PenaltySpec.for_receptor(HingeWall, receptor, queries, mu=8.0)
 config = ScreenConfig(penalty=spec)
 ```
 
@@ -309,6 +309,7 @@ The receptor and the query ligands must share a frame before preparation (for
 example the crystal or docking frame). `queries` remembers each query's
 preparation transform, so `for_receptor` places the wall correctly for every
 query. `mu` is a dimensionless multiplier on the wall; calibrate it against column 20, which reports the volume the wall removed.
+`GaussianWall` is the other producer; both take a receptor or raw coordinates.
 There is no command-line option for this yet; it is set through `ScreenConfig`.
 
 The wall only reaches `pad_a` (12 Å by default, tapering over its last 4 Å) past
@@ -316,7 +317,7 @@ each query's bounding box, and is zero beyond. If the library holds molecules
 much larger than the query, set `pad_a` so that `pad_a - taper_a` covers how far
 their atoms can sit from the query box (roughly the library's largest distance
 from a molecule's centroid, less the query's half-size, plus a few Å), for
-example `PenaltySpec.for_receptor(GaussianWall, receptor, queries, mu=8.0,
+example `PenaltySpec.for_receptor(HingeWall, receptor, queries, mu=8.0,
 pad_a=20.0)`. Nothing scans the library to choose this for you; see
 [doc/PENALTY_FIELD.md](doc/PENALTY_FIELD.md) section 8.
 

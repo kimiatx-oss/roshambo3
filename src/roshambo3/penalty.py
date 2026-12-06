@@ -15,7 +15,7 @@ modes). This module holds the pieces a caller touches:
   lattice. **The lattice is the definition**: whatever function produced it,
   the penalty a pose receives is the trilinear interpolant of these nodes.
   That is what lets a producer be anything with an analytic gradient (a sum of
-  Gaussians, say, or a function of distance to a surface), not just a sum over atom pairs.
+  Gaussians, a hinge on distance to a surface), not just a sum over atom pairs.
 * :class:`PenaltyField` -- anything that can *render* a lattice for a region and
   spacing. Rendering is on demand because the screening engine uses a different
   field spacing per library bucket (``engine.config.FIELD_SPACING_BY_WIDTH``),
@@ -493,6 +493,229 @@ def load_receptor(path, *, exclude_residues=("HOH", "WAT", "DOD"),
     return Receptor(positions[keep], rad)
 
 
+class HingeWall(_Sealed):
+    """A hinge on the distance to the receptor's surface, squared.
+
+    ``d(x)`` is the signed gap from ``x`` to the receptor's van der Waals
+    surface, ``min_k(|x - c_k| - r_k)``: positive outside the atoms, negative
+    inside. A library atom centered at gap ``probe_radius`` touches the receptor;
+    the penetration is how far inside that it sits, less an allowed
+    ``contact_tolerance``::
+
+        p(x) = max(0, probe_radius - contact_tolerance - d(x))
+        W(x) = weight * (p(x) / length)^2
+
+    ``W`` is zero outside contact, so ordinary contacts and solvent exits cost
+    nothing, and it grows without bound with penetration, so an atom buried deep
+    in the receptor is still pushed out (a sum of Gaussians flattens there and
+    does not). The gradient is analytic: ``-2 weight p / length^2 * grad d``,
+    with ``grad d`` the unit vector from the nearest atom.
+
+    ``smoothing`` > 0 replaces the minimum over atoms with a soft minimum of
+    temperature ``smoothing`` Angstrom, ``-tau log sum_k exp(-d_k / tau)``, which
+    removes the gradient kink where the nearest atom changes; it slightly
+    over-counts penetration where atoms crowd. ``smoothing = 0`` is the hard
+    minimum. Sources farther from a node than ``probe_radius - contact_tolerance +
+    6 smoothing`` beyond their radius take no part in it. ``weight`` is in cubic
+    Angstrom per library atom (``W`` is a volume penalty per atom), ``length`` in
+    Angstrom.
+
+    Rendering, the edge taper and ``identity`` behave as for
+    :class:`GaussianWall`, including that the wall exists only within ``pad_a``
+    of the query box: set it for the largest library molecule. A receptor in the query's frame is the caller's job
+    (:meth:`from_receptor`, :meth:`PenaltySpec.for_receptor`).
+    """
+
+    DEFAULT_MAX_NODES = GaussianWall.DEFAULT_MAX_NODES
+
+    def __init__(self, xyz, radii=DEFAULT_RADIUS, *, probe_radius: float = 1.7,
+                 contact_tolerance: float = 0.5, length: float = 1.0,
+                 weight: float = 1.0, smoothing: float = 0.0,
+                 pad_a: float = 12.0, taper_a: float = 4.0,
+                 frame: Optional[tuple] = None, max_nodes: Optional[int] = None):
+        receptor = Receptor(xyz, radii)
+        probe_radius, contact_tolerance = float(probe_radius), float(contact_tolerance)
+        length, weight, smoothing = float(length), float(weight), float(smoothing)
+        pad_a, taper_a = float(pad_a), float(taper_a)
+        if not (math.isfinite(probe_radius) and probe_radius > 0.0):
+            raise ValueError("probe_radius must be positive")
+        if not (math.isfinite(contact_tolerance)
+                and 0.0 <= contact_tolerance < probe_radius):
+            raise ValueError("contact_tolerance must lie in [0, probe_radius)")
+        if not (math.isfinite(length) and length > 0.0):
+            raise ValueError("length must be positive")
+        if not (math.isfinite(weight) and weight >= 0.0):
+            raise ValueError("weight must be finite and non-negative")
+        if not (math.isfinite(smoothing) and smoothing >= 0.0):
+            raise ValueError("smoothing must be finite and non-negative")
+        if not (math.isfinite(pad_a) and pad_a > 0.0):
+            raise ValueError("pad_a must be positive")
+        if not (math.isfinite(taper_a) and 0.0 <= taper_a <= pad_a):
+            raise ValueError("taper_a must lie in [0, pad_a]")
+        self.xyz, self.radii = receptor.xyz, receptor.radii
+        self.probe_radius, self.contact_tolerance = probe_radius, contact_tolerance
+        self.length, self.weight, self.smoothing = length, weight, smoothing
+        self.pad_a, self.taper_a = pad_a, taper_a
+        self.max_nodes = int(self.DEFAULT_MAX_NODES if max_nodes is None
+                             else max_nodes)
+        if self.max_nodes < 8:
+            raise ValueError("max_nodes must be at least 8")
+        self.frame = None
+        if frame is not None:
+            self.frame = (np.asarray(frame[0], dtype=np.float64).reshape(3, 3),
+                          np.asarray(frame[1], dtype=np.float64).reshape(3))
+        h = hashlib.sha256()
+        h.update(b"hinge")
+        for part in (self.xyz, self.radii, np.array(
+                [probe_radius, contact_tolerance, length, weight, smoothing,
+                 pad_a, taper_a])):
+            h.update(np.ascontiguousarray(part).tobytes())
+        if self.frame is not None:
+            h.update(self.frame[0].tobytes())
+            h.update(self.frame[1].tobytes())
+        self._identity = h.hexdigest()
+        self._seal()
+
+    @classmethod
+    def from_receptor(cls, receptor: "Receptor", frame, **kwargs) -> "HingeWall":
+        """The receptor carried into a frame ``(rotation, translation)``."""
+        rotation, translation = frame
+        return cls(apply_rigid(receptor.xyz, rotation, translation),
+                   receptor.radii, frame=(rotation, translation), **kwargs)
+
+    @property
+    def identity(self) -> str:
+        return self._identity
+
+    @property
+    def _reach(self) -> float:
+        """Distance beyond an atom's radius at which it still takes part."""
+        return (self.probe_radius - self.contact_tolerance
+                + 6.0 * self.smoothing)
+
+    # -- the exact function the lattice samples -----------------------------
+
+    def _evaluate(self, points: np.ndarray):
+        """``(W, grad W)`` at ``points`` ``[m, 3]``, from every participating source."""
+        p = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+        delta = p[:, None, :] - self.xyz[None, :, :]
+        dist = np.sqrt((delta ** 2).sum(-1))
+        gap = dist - self.radii[None, :]
+        near = gap <= self._reach
+        safe = np.where(dist > 1e-12, dist, 1.0)
+        unit = np.where((dist > 1e-12)[..., None], delta / safe[..., None], 0.0)
+        gap_masked = np.where(near, gap, np.inf)
+        dmin = gap_masked.min(axis=1)
+        any_near = np.isfinite(dmin)
+        if self.smoothing > 0.0:
+            e = np.where(near, np.exp(-(gap - np.where(any_near, dmin, 0.0)[:, None])
+                                      / self.smoothing), 0.0)
+            total = e.sum(axis=1)
+            safe_total = np.where(total > 0.0, total, 1.0)
+            d = np.where(any_near, dmin - self.smoothing * np.log(safe_total), np.inf)
+            grad_d = (e[..., None] * unit).sum(axis=1) / safe_total[:, None]
+        else:
+            nearest = np.argmin(gap_masked, axis=1)
+            d = dmin
+            grad_d = unit[np.arange(len(p)), nearest]
+        pen = np.where(any_near,
+                       np.maximum(self.probe_radius - self.contact_tolerance - d,
+                                  0.0), 0.0)
+        w = self.weight * (pen / self.length) ** 2
+        g = (-2.0 * self.weight * pen / self.length ** 2)[:, None] * grad_d
+        return w, np.where((pen > 0.0)[:, None], g, 0.0)
+
+    def value(self, points) -> np.ndarray:
+        """``W`` at ``points`` ``[m, 3]`` (no edge taper)."""
+        return self._evaluate(points)[0]
+
+    def gradient(self, points) -> np.ndarray:
+        """``grad W`` at ``points`` ``[m, 3]``, analytic (no edge taper)."""
+        return self._evaluate(points)[1]
+
+    # -- rendering ----------------------------------------------------------
+
+    def render(self, box_lo, box_hi, spacing_a: float) -> PenaltyLattice:
+        h = float(spacing_a)
+        if not (math.isfinite(h) and h > 0.0):
+            raise ValueError("spacing_a must be positive")
+        box_lo = np.asarray(box_lo, dtype=np.float64).reshape(3)
+        box_hi = np.asarray(box_hi, dtype=np.float64).reshape(3)
+        if not (np.isfinite(box_lo).all() and np.isfinite(box_hi).all()
+                and (box_hi >= box_lo).all()):
+            raise ValueError("box_lo/box_hi must be finite with hi >= lo")
+        lo = box_lo - self.pad_a
+        hi = box_hi + self.pad_a
+        counts = np.maximum(np.ceil((hi - lo) / h).astype(np.int64), 1) + 1
+        nx, ny, nz = (int(c) for c in counts)
+        if nx * ny * nz > self.max_nodes:
+            raise MemoryError(
+                f"a {nx} x {ny} x {nz} penalty lattice ({nx * ny * nz:,} nodes) "
+                f"exceeds max_nodes={self.max_nodes:,}; check the spacing "
+                f"({h} A) and the margin pad_a={self.pad_a} A, or raise max_nodes")
+        axes = [lo[k] + h * np.arange(counts[k]) for k in range(3)]
+        shape = (nz, ny, nx)
+
+        def windows():
+            """Per source: the node window it reaches, with gap and unit vector."""
+            for c, r in zip(self.xyz, self.radii):
+                radius = r + self._reach
+                window = []
+                for k in range(3):
+                    i0 = max(int(math.floor((c[k] - radius - lo[k]) / h)), 0)
+                    i1 = min(int(math.ceil((c[k] + radius - lo[k]) / h)) + 1,
+                             int(counts[k]))
+                    window.append((i0, i1))
+                if any(i1 <= i0 for i0, i1 in window):
+                    continue
+                dx = axes[0][window[0][0]:window[0][1]] - c[0]
+                dy = axes[1][window[1][0]:window[1][1]] - c[1]
+                dz = axes[2][window[2][0]:window[2][1]] - c[2]
+                dist = np.sqrt(dz[:, None, None] ** 2 + dy[None, :, None] ** 2
+                               + dx[None, None, :] ** 2)
+                near = dist <= radius
+                safe = np.where(dist > 1e-12, dist, 1.0)
+                live = dist > 1e-12
+                unit = np.stack([np.where(live, dx[None, None, :] / safe, 0.0),
+                                 np.where(live, dy[None, :, None] / safe, 0.0),
+                                 np.where(live, dz[:, None, None] / safe, 0.0)],
+                                axis=-1)
+                yield (slice(*window[2]), slice(*window[1]), slice(*window[0])), \
+                    near, dist - r, unit
+
+        dmin = np.full(shape, np.inf)
+        direction = np.zeros(shape + (3,))
+        for sl, near, gap, unit in windows():
+            better = near & (gap < dmin[sl])
+            dmin[sl] = np.where(better, gap, dmin[sl])
+            direction[sl] = np.where(better[..., None], unit, direction[sl])
+        reached = np.isfinite(dmin)
+        if self.smoothing > 0.0:
+            total = np.zeros(shape)
+            weighted = np.zeros(shape + (3,))
+            for sl, near, gap, unit in windows():
+                ref = np.where(reached[sl], dmin[sl], 0.0)
+                e = np.where(near, np.exp(-(gap - ref) / self.smoothing), 0.0)
+                total[sl] += e
+                weighted[sl] += e[..., None] * unit
+            safe_total = np.where(total > 0.0, total, 1.0)
+            d = np.where(reached, dmin - self.smoothing * np.log(safe_total), np.inf)
+            direction = weighted / safe_total[..., None]
+        else:
+            d = dmin
+        pen = np.where(reached,
+                       np.maximum(self.probe_radius - self.contact_tolerance - d, 0.0),
+                       0.0)
+        value = self.weight * (pen / self.length) ** 2
+        grad = np.where((pen > 0.0)[..., None],
+                        (-2.0 * self.weight * pen / self.length ** 2)[..., None]
+                        * direction, 0.0)
+        if self.taper_a > 0.0:
+            _apply_taper(value, grad, axes, lo, hi, self.taper_a)
+        return PenaltyLattice(lo, h, value, grad)
+
+
+
 def _frames_digest(frames) -> Optional[str]:
     if frames is None:
         return None
@@ -716,12 +939,12 @@ class PenaltySpec:
         The queries and the receptor must share a frame before preparation (for
         example the docking or crystal frame the ligands were posed in). The
         receptor is carried into every query's prepared frame, so each query gets
-        its own field. ``producer`` is :class:`GaussianWall` or another producer with ``from_receptor``
+        its own field. ``producer`` is :class:`HingeWall` or :class:`GaussianWall`
         and ``producer_kwargs`` are its parameters::
 
             queries = load_queries("ligands.sdf")
             receptor = load_receptor("pocket.pdb")
-            spec = PenaltySpec.for_receptor(GaussianWall, receptor, queries, mu=4.0)
+            spec = PenaltySpec.for_receptor(HingeWall, receptor, queries, mu=4.0)
         """
         return cls.per_query(
             lambda rotation, translation: producer.from_receptor(

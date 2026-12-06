@@ -191,6 +191,14 @@
   "test_metal_cli.py": [],
   "test_metal_kernel_source.py": [],
   "test_metal_quality_diagnosis.py": [],
+  "test_penalty_alignment.py": [
+    "test_cuda_self_alignment_without_a_penalty_is_the_identity",
+    "test_cuda_a_receptor_atom_on_a_terminal_atom_is_a_real_clash",
+    "test_cuda_the_search_avoids_the_penalty_monotonically_in_mu",
+    "test_cuda_the_engine_finds_what_the_objectives_own_optimizer_finds",
+    "test_cuda_a_wall_far_from_the_ligand_changes_nothing",
+    "test_cuda_walls_on_opposite_ends_push_the_ligand_opposite_ways"
+  ],
   "test_penalty_metal.py": [],
   "test_metrics.py": [],
   "test_molecule_level.py": [],
