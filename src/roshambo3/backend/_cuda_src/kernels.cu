@@ -1351,6 +1351,22 @@ __device__ __forceinline__ void apply_update(float * q, float * t, float * g,
     t[0] += dt[0]; t[1] += dt[1]; t[2] += dt[2];
 }
 
+// A similarity's denominator, den = wa*A + wb*B + wc*C. The shipped Tanimoto
+// keeps its literal expression: the general form is a different FMA
+// contraction and would make a declared numerics change out of a default-path
+// refactor. See roshambo3.similarity.
+__device__ __forceinline__ float r3_sim_den(float wa, float wb, float wc,
+                                            float a, float b, float c){
+    const bool is_tanimoto = (wa == 1.0f && wb == 1.0f && wc == -1.0f);
+    return is_tanimoto ? (a + b - c) : (wa*a + wb*b + wc*c);
+}
+
+__device__ __forceinline__ float r3_sim_ratio(float wa, float wb, float wc,
+                                              float c, float a, float b){
+    const float den = r3_sim_den(wa, wb, wc, a, b, c);
+    return (den > 0.0f) ? c / den : 0.0f;
+}
+
 // Per-channel gradient weights used to mix the shape and color gradients.
 //
 // The reported score is a blend of two Tanimotos, so the gradient of that
@@ -1368,7 +1384,9 @@ __device__ __forceinline__ void apply_update(float * q, float * t, float * g,
 // disturb the relative weighting of the two channels: dT/dV scales as 1/V and
 // the gradient scales as V.
 __device__ void combo_gradient_weights(const float * va, const float * vb, const float * v,
-                                       bool legacy, float * w_shape, float * w_color){
+                                       bool legacy, float * w_shape, float * w_color,
+                                       float sim_wa = 1.0f, float sim_wb = 1.0f,
+                                       float sim_wc = -1.0f){
 
     if (legacy){
         *w_shape = 1.0f;
@@ -1379,13 +1397,35 @@ __device__ void combo_gradient_weights(const float * va, const float * vb, const
     float sum       = va[0] + vb[0];
     float sum_color = va[1] + vb[1];
 
-    float den = sum - v[0];
-    float r   = (den > 0.0f) ? sum/den : 0.0f;
-    *w_shape  = r*r;
+    // These are RESIDUAL weights: get_gradient already divided each channel by
+    // its own S_AA + S_BB, so what is left to apply is dT/dC times that sum.
+    // For the Tanimoto, dT/dC = sum/den^2, so the residual is (sum/den)^2 --
+    // the literal form below, kept exactly so the shipped path does not move.
+    //
+    // In general dT/dC = (wa*A + wb*B)/den^2, so the residual is
+    // (wa*A + wb*B)*sum/den^2. For ANY Tversky, whose wc is zero, the
+    // numerator IS the denominator and that collapses to sum/den -- a
+    // different shape from the Tanimoto's square, not the same expression with
+    // other coefficients.
+    const bool sim_default = (sim_wa == 1.0f && sim_wb == 1.0f && sim_wc == -1.0f);
 
-    float den_color = sum_color - v[1];
-    float rc = (den_color > 0.0f) ? sum_color/den_color : 0.0f;
-    *w_color = rc*rc;
+    if (sim_default){
+        float den = sum - v[0];
+        float r   = (den > 0.0f) ? sum/den : 0.0f;
+        *w_shape  = r*r;
+
+        float den_color = sum_color - v[1];
+        float rc = (den_color > 0.0f) ? sum_color/den_color : 0.0f;
+        *w_color = rc*rc;
+    } else {
+        const float num_s = sim_wa*va[0] + sim_wb*vb[0];
+        const float den_s = num_s + sim_wc*v[0];
+        *w_shape = (den_s > 0.0f) ? (num_s*sum)/(den_s*den_s) : 0.0f;
+
+        const float num_c = sim_wa*va[1] + sim_wb*vb[1];
+        const float den_c = num_c + sim_wc*v[1];
+        *w_color = (den_c > 0.0f) ? (num_c*sum_color)/(den_c*den_c) : 0.0f;
+    }
 }
 
 // Optimize the overlap of a single (molA, molB) pair for ONE start mode and
@@ -1590,7 +1630,9 @@ __device__ void optimize_one(const EltA * molA, const TypeA * molA_type, int mol
             // the converged pose was not a stationary point of the
             // reported score.
             float w_shape, w_color;
-            combo_gradient_weights(va, vb, vs, legacy_combo_gradient, &w_shape, &w_color);
+            combo_gradient_weights(va, vb, vs, legacy_combo_gradient,
+                                   &w_shape, &w_color,
+                                   sim_wa, sim_wb, sim_wc);
 
             float a_shape = (1-mixing_param)*w_shape;
             float a_color = mixing_param*w_color;
@@ -1659,8 +1701,7 @@ __device__ void optimize_one(const EltA * molA, const TypeA * molA_type, int mol
     float tc = 0.0;
 
     if(optim_color){
-        const float den_c = va[1] + vb[1] - vs[1];
-        tc = (den_c > 0.0f) ? vs[1] / den_c : 0.0f;
+        tc = r3_sim_ratio(sim_wa, sim_wb, sim_wc, vs[1], va[1], vb[1]);
     }
 
     // we use the mixing param to weight the tanimotos
@@ -4424,7 +4465,8 @@ __global__ __launch_bounds__(COMBO_NTHREADS, MINB) void optimize_pairs_field_ker
                     const float vb2_[2] = {vb0, vb1};
                     float ws_, wc_;
                     combo_gradient_weights(va2_, vb2_, seed_ov,
-                                           legacy_combo_gradient, &ws_, &wc_);
+                                           legacy_combo_gradient, &ws_, &wc_,
+                                           sim_wa, sim_wb, sim_wc);
                     stale_a_shape = (1.0f - mixing_param)*ws_;
                     stale_a_color = mixing_param*wc_;
                     #pragma unroll
@@ -4451,10 +4493,10 @@ __global__ __launch_bounds__(COMBO_NTHREADS, MINB) void optimize_pairs_field_ker
                     // start is the best combination. Mode 2 (COLOR == 1) selects
                     // on shape, below, and each is the criterion its own
                     // objective names.
-                    const float den_s = sum_s - ov[0];
-                    const float den_c = (va1 + vb1) - ov[1];
-                    const float ts_f  = (den_s > 0.0f) ? ov[0]/den_s : 0.0f;
-                    const float tc_f  = (den_c > 0.0f) ? ov[1]/den_c : 0.0f;
+                    const float ts_f = r3_sim_ratio(sim_wa, sim_wb, sim_wc,
+                                                    ov[0], va0, vb0);
+                    const float tc_f = r3_sim_ratio(sim_wa, sim_wb, sim_wc,
+                                                    ov[1], va1, vb1);
                     const float sel   = (1.0f - mixing_param)*ts_f + mixing_param*tc_f;
                     if constexpr (METADATA) {
                         if (ai == 0 && start_objectives)
@@ -4501,7 +4543,8 @@ __global__ __launch_bounds__(COMBO_NTHREADS, MINB) void optimize_pairs_field_ker
                 const float vb2[2] = {vb0, vb1};
                 float w_shape, w_color;
                 combo_gradient_weights(va2, vb2, ov, legacy_combo_gradient,
-                                       &w_shape, &w_color);
+                                       &w_shape, &w_color,
+                                       sim_wa, sim_wb, sim_wc);
                 const float a_shape = (1.0f - mixing_param)*w_shape;
                 const float a_color = mixing_param*w_color;
                 if constexpr (ACCUM_MODE == 0){
@@ -4789,8 +4832,7 @@ __global__ __launch_bounds__(COMBO_NTHREADS, MINB) void optimize_pairs_field_ker
         // `total` folds to `ts`, and the color Tanimoto and volume to +0.0f.
         float tc = 0.0f, total = ts;
         if constexpr (COLOR > 0 && ROSHAMBO3_FINAL_EXACT_COLOR){
-            const float den_c = va1 + vb1 - vcsum;
-            tc    = (den_c > 0.0f) ? vcsum/den_c : 0.0f;
+            tc = r3_sim_ratio(sim_wa, sim_wb, sim_wc, vcsum, va1, vb1);
             total = (1.0f - mixing_param)*ts + mixing_param*tc;
         }
         float * o = &scores[(size_t)row*DV];

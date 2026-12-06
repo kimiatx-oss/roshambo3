@@ -710,11 +710,7 @@ def score_pairs(
     # would no longer weight comparable quantities once the two channels have
     # different ceilings.
     _similarity.validate(similarity, tversky_weight)
-    if similarity != _similarity.TANIMOTO and color:
-        raise ValueError(
-            f"similarity={similarity!r} is shape-only for now; it is not "
-            "defined for color or combination scoring. Use color=False, or "
-            "similarity='tanimoto'.")
+    # Color and combination honour the similarity too, as on the CPU.
     _sim_wa, _sim_wb, _sim_wc = _similarity.coefficients(similarity,
                                                          tversky_weight)
 
