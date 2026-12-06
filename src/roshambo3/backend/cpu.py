@@ -1845,7 +1845,7 @@ def score_pairs(
                 int(opt["steps"]), np.float32(opt["lr_q"]),
                 np.float32(opt["lr_t"]), int(start_mode), np.float32(mixing),
                 with_census, with_phase_timers, color_grain,
-                field_backend_codes, 0.5, 4.0, prepared_color_fields,
+                field_backend_codes, prepared_color_fields,
                 shape_backend_code, shape_grain_code, int(shape_width),
                 np.float32(effective_shape_field_spacing),
                 np.float32(shape_field_padding_angstrom),

@@ -2265,6 +2265,14 @@ prepare_color_field_handle(py::array_t<float, py::array::c_style> qc,
     return handle;
 }
 
+// The combo color field geometry is fixed, and was fixed before it stopped
+// being a parameter: optimize_scalar_combo's only caller passed these two
+// literals, identical to the pybind defaults it also carried, and
+// cpu.prepare_color_fields documents the geometry as fixed. Two positional
+// slots that carried no caller intent.
+constexpr double kComboColorFieldSpacingAngstrom = 0.5;
+constexpr double kComboColorFieldPaddingAngstrom = 4.0;
+
 struct ComboColorFieldState {
     std::vector<int> backend_codes;
     std::vector<std::vector<int>> backend_codes_by_query;
@@ -2506,7 +2514,6 @@ py::tuple optimize_scalar_combo(
     py::array_t<float, py::array::c_style> p, int steps, float lr_q, float lr_t,
     int start_mode, float mixing, bool with_census, bool with_timers,
     int color_grain, py::object color_field_backends,
-    double color_field_spacing, double color_field_padding,
     py::object prepared_color_fields, int shape_backend, int shape_grain,
     int shape_width, float shape_field_spacing, float shape_field_padding,
     py::object prepared_shape_evaluators, int threads, bool with_worker_timers,
@@ -2794,8 +2801,9 @@ py::tuple optimize_scalar_combo(
     const int field_validation_grain =
         is_color_start_grain(color_grain) ? 11 : color_grain;
     ComboColorFieldState color_field_state = prepare_combo_color_field_state(
-        nf, field_validation_grain, color_field_backends, color_field_spacing,
-        color_field_padding, prepared_color_fields, qc, qt, qn, r, p);
+        nf, field_validation_grain, color_field_backends,
+        kComboColorFieldSpacingAngstrom, kComboColorFieldPaddingAngstrom,
+        prepared_color_fields, qc, qt, qn, r, p);
     const bool use_color_fields = color_field_state.use_color_fields;
     const std::vector<int>& field_backend_codes =
         color_field_state.backend_codes;
@@ -3076,8 +3084,8 @@ py::tuple optimize_scalar_combo(
     {
         py::gil_scoped_release nogil;
         build_combo_color_field_state(color_field_state, qv, qs, mat,
-                                      color_field_spacing, color_field_padding,
-                                      stats);
+                                      kComboColorFieldSpacingAngstrom,
+                                      kComboColorFieldPaddingAngstrom, stats);
     }
     const std::vector<std::shared_ptr<ColorFieldBundle>>& field_bundles =
         color_field_state.bundles;
@@ -6352,8 +6360,6 @@ void bind_scalar_color(py::module_& module) {
                py::arg("with_census"), py::arg("with_timers"),
                py::arg("color_grain") = 0,
                py::arg("color_field_backends") = py::none(),
-               py::arg("color_field_spacing") = 0.5,
-               py::arg("color_field_padding") = 4.0,
                py::arg("prepared_color_fields") = py::none(),
                py::arg("shape_backend") = 0, py::arg("shape_grain") = 0,
                py::arg("shape_width") = 1,
