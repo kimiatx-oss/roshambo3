@@ -139,7 +139,7 @@ def score_pairs(
     An explicit pair list is the sparse form and is read as given. The two
     forms score the same pairs bit-identically.
 
-    Returns the ``[n_pairs, 20]`` score block, or ``None`` when ``topk`` is
+    Returns the ``[n_pairs, N_SCORE_COLUMNS]`` score block, or ``None`` when ``topk`` is
     given -- in that case the dense block never leaves the device and there is
     nothing to return.
 

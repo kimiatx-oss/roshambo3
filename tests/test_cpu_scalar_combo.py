@@ -7,6 +7,7 @@ from roshambo3.reference import color as C
 from roshambo3.numerics import COORD_SCALE
 
 from test_cpu_scalar_color import cases, packed
+from roshambo3.scores import N_SCORE_COLUMNS
 
 pytestmark = pytest.mark.skipif(not cpu.available(), reason="CPU extension absent")
 
@@ -172,7 +173,7 @@ def test_scalar_extension_rejects_short_query_type_plane():
                             "library_coords", "library_counts",
                             "pair_query_row", "pair_library_row",
                             "interaction_r", "interaction_p")]
-    shape = np.zeros((1, 20), np.float32)
+    shape = np.zeros((1, N_SCORE_COLUMNS), np.float32)
     with pytest.raises(ValueError, match="query types must match"):
         cpu.extension().rescore_scalar_color(
             *args, shape, np.float32(0.5), False, False)

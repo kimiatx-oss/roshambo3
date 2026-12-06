@@ -46,7 +46,7 @@ struct DeviceTopKState {
     int k = 0;
     int cap = 0;
     int rank_col = 0;
-    int dv = 20;
+    int dv = R3_N_SCORE_COLUMNS;
     bool keep_cols = true;
     int device_id = 0;
 

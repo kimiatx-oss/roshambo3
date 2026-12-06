@@ -305,7 +305,7 @@ class Engine:
         """A reused host score buffer.
 
         A screen is thousands of launches of the same shape, and allocating and
-        zeroing a fresh ``[n_rows, 20]`` float32 each time is 160 MB per launch
+        zeroing a fresh ``[n_rows, N_SCORE_COLUMNS]`` float32 each time is 168 MB per launch
         at a 250k block and 8 queries. The zeroing was never needed: the copy
         back overwrites every row the kernel owns.
         """
@@ -910,7 +910,7 @@ class Engine:
             else:
                 topk_state_budget_bytes = integer
         if not 0 <= int(rank_column) < N_SCORE_COLUMNS:
-            raise ValueError("rank_column must be in [0, 19]")
+            raise ValueError(f"rank_column must be in [0, {N_SCORE_COLUMNS - 1}]")
         if level not in ("conformer", "molecule"):
             raise ValueError("level must be 'conformer' or 'molecule'")
         if int(color_grain) not in (0, 11, 16):
@@ -1068,7 +1068,7 @@ class Engine:
         if interaction_r.ndim != 2 or interaction_p.shape != interaction_r.shape:
             raise ValueError("query interaction matrices must have matching 2-D shapes")
         if int(rank_column) >= N_SCORE_COLUMNS:
-            raise ValueError("rank_column must be in [0, 19]")
+            raise ValueError(f"rank_column must be in [0, {N_SCORE_COLUMNS - 1}]")
         if not descriptors:
             self._worker_query_cache = None
             self._worker_self_cache = None

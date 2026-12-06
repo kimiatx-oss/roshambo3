@@ -257,6 +257,9 @@
   "test_optimizer.py": [],
   "test_optimizer_qualification_lane.py": [],
   "test_pack_into.py": [],
+  "test_penalty_column.py": [
+    "TestCudaColumn"
+  ],
   "test_pharmacophore.py": [],
   "test_planar_tile_cuda.py": [
     "*"
@@ -296,6 +299,7 @@
   "test_rsb3_source_group_subset.py": [],
   "test_run_kinds.py": [],
   "test_run_record_no_gpu.py": [],
+  "test_score_layout.py": [],
   "test_screen_mode_contracts.py": [],
   "test_screening_regression.py": [],
   "test_sdf_merge_conformers.py": [],

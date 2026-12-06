@@ -3353,6 +3353,7 @@ py::tuple optimize_scalar_combo(
         for (int k = 0; k < 3; ++k)
             o[13 + k] = best_t[k];
         o[16] = 1.0f;
+        o[R3_COL_PENALTY_OVERLAP] = 0.0f;
         if (with_census) winners[row] = best_start;
         emit_final_row(worker, row);
     };
@@ -3385,6 +3386,7 @@ py::tuple optimize_scalar_combo(
         for (int k = 0; k < 3; ++k)
             o[13 + k] = pose.translation[k] / COORD_SCALE;
         o[16] = 1.0f;
+        o[R3_COL_PENALTY_OVERLAP] = 0.0f;
         if (with_census) winners[row] = best_start;
         emit_final_row(worker, row);
     };
@@ -6478,6 +6480,15 @@ void bind_scalar_color(py::module_& module) {
             const bool reuse_query_self = copy_self(prepared_query_self, qself);
             const bool reuse_library_self =
                 copy_self(prepared_library_self, lself);
+            // Rows are indexed at a fixed stride below, so a block of any other
+            // width (an old fixture, say) would be read and written out of
+            // bounds and score garbage without an error.
+            if (shape.ndim() != 2 ||
+                shape.shape(1) != py::ssize_t(N_SCORE_COLUMNS) ||
+                shape.shape(0) != py::ssize_t(pq.size()))
+                throw std::invalid_argument(
+                    "shape rows must be [n_pairs, " +
+                    std::to_string(N_SCORE_COLUMNS) + "] score rows");
             py::array_t<float> out({shape.shape(0), shape.shape(1)});
             std::memcpy(out.mutable_data(), shape.data(),
                         size_t(shape.size()) * sizeof(float));
@@ -6553,11 +6564,11 @@ void bind_scalar_color(py::module_& module) {
                             conformer_batches
                                 .output_order[first_row + size_t(lane)];
                         rows[lane] = row;
-                        const float* pose = src + row * 20;
+                        const float* pose = src + row * R3_N_SCORE_COLUMNS;
                         for (int k = 0; k < 4; ++k)
-                            quaternions[lane][k] = pose[9 + k];
+                            quaternions[lane][k] = pose[R3_COL_POSE_QUAT + k];
                         for (int k = 0; k < 3; ++k)
-                            translations[lane][k] = pose[13 + k];
+                            translations[lane][k] = pose[R3_COL_POSE_TRANSLATION + k];
                     }
                     ColorEvaluation colors[COLOR_CONFORMER_LANES];
                     uint64_t batch_terms[COLOR_CONFORMER_LANES]{};
@@ -6570,8 +6581,8 @@ void bind_scalar_color(py::module_& module) {
                     for (int lane = 0; lane < n_conformers; ++lane) {
                         const size_t row = rows[lane];
                         // Rows come from the batch's output_order.
-                        const float* in = src + row * 20;
-                        float* o = dst + row * 20;
+                        const float* in = src + row * R3_N_SCORE_COLUMNS;
+                        float* o = dst + row * R3_N_SCORE_COLUMNS;
                         const double aa =
                             recompute_self ? overlap(qv[size_t(qi[row])],
                                                      qv[size_t(qi[row])], mat,
@@ -6601,19 +6612,19 @@ void bind_scalar_color(py::module_& module) {
 #endif
             } else {
                 for (size_t row = 0; row < n_pairs; ++row) {
-                    const float* in = src + row * 20;
-                    float* o = dst + row * 20;
+                    const float* in = src + row * R3_N_SCORE_COLUMNS;
+                    float* o = dst + row * R3_N_SCORE_COLUMNS;
                     double ab;
                     if (rescore_grain == 0) {
                         const auto posed = pose_color(lv[size_t(li[row])], ls,
-                                                      in + 9, in + 13);
+                                                      in + R3_COL_POSE_QUAT, in + R3_COL_POSE_TRANSLATION);
                         ab = overlap(qv[size_t(qi[row])], lv[size_t(li[row])],
                                      mat, qs, ls, posed.data(),
                                      with_census ? &cross_terms : nullptr);
                     } else {
                         ab = feature_color_evaluation(
                                  qv[size_t(qi[row])], lv[size_t(li[row])], mat,
-                                 qs, ls, in + 9, in + 13, rescore_grain,
+                                 qs, ls, in + R3_COL_POSE_QUAT, in + R3_COL_POSE_TRANSLATION, rescore_grain,
                                  with_census ? &cross_terms : nullptr, false)
                                  .value;
                     }

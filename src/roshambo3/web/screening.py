@@ -7,7 +7,8 @@ import time
 import numpy as np
 from rdkit import Chem
 
-from roshambo3.scores import TANIMOTO_COMBINATION, TANIMOTO_SHAPE
+from roshambo3.scores import (N_SCORE_COLUMNS, TANIMOTO_COMBINATION,
+                               TANIMOTO_SHAPE)
 
 
 def merge_hits(parts, mol_ids, k, rank_col, conf_indices=None):
@@ -23,7 +24,7 @@ def merge_hits(parts, mol_ids, k, rank_col, conf_indices=None):
             if int(mid) not in candidates or key < candidates[int(mid)][0]:
                 candidates[int(mid)] = (key, row, int(gid), qi, int(ci))
     best = sorted(candidates.items(), key=lambda entry: entry[1][0])[:k]
-    result = (np.asarray([v[1] for _, v in best], dtype=np.float32).reshape(-1, 20),
+    result = (np.asarray([v[1] for _, v in best], dtype=np.float32).reshape(-1, N_SCORE_COLUMNS),
               np.asarray([v[2] for _, v in best], dtype=np.int64),
               np.asarray([v[3] for _, v in best], dtype=np.int32),
               np.asarray([mid for mid, _ in best], dtype=np.int64))

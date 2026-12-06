@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from roshambo3.scores import N_SCORE_COLUMNS
 
 cpu = pytest.importorskip("roshambo3.backend.cpu")
 pytestmark = pytest.mark.skipif(not cpu.available(),
@@ -138,7 +139,7 @@ class TestTheRefusalOrder:
         """The refusal wiring must not perturb the ordinary shape-only path
         at all -- no query_types, no interaction matrices, mixing=0."""
         scores = cpu.score_pairs(steps=5, **_shape_only_fixture())
-        assert scores.shape[1] == 20
+        assert scores.shape[1] == N_SCORE_COLUMNS
         assert np.isfinite(scores).all()
 
 

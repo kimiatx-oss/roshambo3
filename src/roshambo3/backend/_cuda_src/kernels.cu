@@ -1988,7 +1988,7 @@ __global__ void optimize_pairs_analytic_kernel(
         float cut2, int color_placement,
         int * winning_starts, float * start_objectives){
 
-    const int DV = 20;
+    const int DV = R3_N_SCORE_COLUMNS;
 
     int wi     = blockIdx.x;
     int qrow   = wi_qrow[wi];
@@ -2065,8 +2065,8 @@ __global__ void optimize_pairs_analytic_kernel(
 
     int N_starts = start_mode_n[start_mode];
 
-    float scores_register[20];
-    for(int j=0;j<20;++j) scores_register[j]=0.0f;
+    float scores_register[DV];
+    for(int j=0;j<DV;++j) scores_register[j]=0.0f;
 
     int  row    = tstart + threadIdx.x;
     bool active = (threadIdx.x < tcount);
@@ -3967,7 +3967,7 @@ __global__ __launch_bounds__(COMBO_NTHREADS, MINB) void optimize_pairs_field_ker
                   "the field kernel is instantiated for update rules 0 "
                   "(AdagradQAdd) and 1 (AdagradExp) only");
 
-    const int DV = 20;
+    const int DV = R3_N_SCORE_COLUMNS;
     // How many Adagrad component bodies THIS lane runs per step.
     constexpr int NBODY = (UPD == 0) ? 7 : ((7 + WA - 1)/WA);
 
@@ -4756,6 +4756,7 @@ __global__ __launch_bounds__(COMBO_NTHREADS, MINB) void optimize_pairs_field_ker
         // The start-mode rotation is already inside bpar (see the header note),
         // so the reconstruction's second rotation is the identity.
         o[16] = 1.0f; o[17] = 0.0f; o[18] = 0.0f; o[19] = 0.0f;
+        o[R3_COL_PENALTY_OVERLAP] = 0.0f;
     }
 }
 

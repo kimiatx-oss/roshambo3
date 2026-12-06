@@ -8,6 +8,7 @@ import pytest
 import roshambo3 as r3
 from roshambo3.backend import cuda as backend
 from roshambo3.backend.cuda import PoseSearch
+from roshambo3.scores import N_SCORE_COLUMNS
 
 needs_gpu = pytest.mark.skipif(not backend.available(),
                                reason="no CUDA extension in this build")
@@ -250,7 +251,7 @@ class TestScoreMatrix:
         dense = r3.score_matrix(qs, corpus, groups=[0])
         with corpus.group(0) as group:
             n = group.n_conf
-        assert dense.scores.shape == (qs.n_conformers, n, 20)
+        assert dense.scores.shape == (qs.n_conformers, n, N_SCORE_COLUMNS)
         assert dense.gids.shape == (n,)
 
     def test_size_guard_refuses_a_matrix_that_is_too_large(self, corpus, queries):

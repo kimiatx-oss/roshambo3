@@ -561,7 +561,7 @@ void optimize_pairs(py::array_t<float> A, py::array_t<int> AT, py::array_t<int> 
                     py::object winning_starts, py::object start_objectives)
 {
     const int D  = 4;
-    const int DV = 20;
+    const int DV = R3_N_SCORE_COLUMNS;
     const bool field = (pose_search == 0);
 
     // This call's counters, written to `call_stats` if the caller passed one.
@@ -1773,7 +1773,7 @@ PYBIND11_MODULE(_roshambo3_cuda, m) {
     py::class_<TopKHandle>(m, "DeviceTopK")
         .def(py::init<int,int,int,int,bool,int>(),
              py::arg("n_query"), py::arg("k"), py::arg("rank_col") = 0,
-             py::arg("dv") = 20, py::arg("keep_cols") = true, py::arg("device_id") = 0)
+             py::arg("dv") = R3_N_SCORE_COLUMNS, py::arg("keep_cols") = true, py::arg("device_id") = 0)
         .def_property_readonly("handle", [](TopKHandle & s){
              return (std::uintptr_t)s.p; })
         .def_property_readonly("n_query", [](TopKHandle & s){ return topk_n_query(s.p); })
@@ -1831,7 +1831,7 @@ PYBIND11_MODULE(_roshambo3_cuda, m) {
     py::class_<MoleculeTopKHandle>(m, "DeviceMoleculeTopK")
         .def(py::init<int,int,int,int,bool,int,long>(),
              py::arg("n_query"), py::arg("k"), py::arg("rank_col") = 0,
-             py::arg("dv") = 20, py::arg("keep_cols") = true,
+             py::arg("dv") = R3_N_SCORE_COLUMNS, py::arg("keep_cols") = true,
              py::arg("device_id") = 0, py::arg("max_block_conformers") = 4096)
         .def_property_readonly("handle", [](MoleculeTopKHandle & s){
              return (std::uintptr_t)s.p; })
@@ -2241,6 +2241,7 @@ PYBIND11_MODULE(_roshambo3_cuda, m) {
     }, "number of visible CUDA devices, or 0");
 
     // ---- the build stamp ---------------------------------------------------
+    m.attr("__n_score_columns__")     = R3_N_SCORE_COLUMNS;
     m.attr("__build_type__")          = ROSHAMBO3_BUILD_TYPE;
     m.attr("__git_sha__")             = ROSHAMBO3_GIT_SHA;
     // BESIDE the commit, never instead of it -- archived run records key on

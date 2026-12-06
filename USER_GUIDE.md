@@ -403,6 +403,7 @@ Score columns are named in `roshambo3.scores`:
 | 9–12 | Pose quaternion |
 | 13–15 | Translation |
 | 16–19 | Start-mode quaternion |
+| 20 | Penalty volume `mu * E` subtracted from the shape overlap (exactly 0 without a penalty field) |
 
 The pose transforms the library conformer. `aligned_poses()` applies that
 transform, then the reported start-mode rotation. Field paths and CPU

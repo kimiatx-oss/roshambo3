@@ -16,10 +16,13 @@ from pathlib import Path
 import numpy as np
 
 from ..engine.config import FIELD_SPACING_BY_WIDTH
+from ..scores import N_SCORE_COLUMNS, PENALTY_OVERLAP
 from .spec import ColorPlacement, PoseSearch, UpdateRule
 
 _SOURCE = Path(__file__).with_name("_metal_src") / "kernels.metal"
 _TEXTURE_BINDING_LIMIT = 128
+#: Bytes in one float32 score row.
+_ROW_BYTES = 4 * N_SCORE_COLUMNS
 
 
 _TOKEN = re.compile(r"\w+|[^\w\s]")
@@ -302,6 +305,8 @@ class MetalContext:
         ):
             raise ValueError("texture32 requires Apple GPU family 9 or newer")
         source = (
+            f"#define R3_N_SCORE_COLUMNS {N_SCORE_COLUMNS}\n"
+            f"#define R3_COL_PENALTY_OVERLAP {PENALTY_OVERLAP}\n"
             f"#define R3_METAL_FAST_SEARCH_EXP2 {int(self.fast_search_exp2)}\n"
             f"#define R3_METAL_TEXTURE_FIELDS {int(field_sampler != 'manual')}\n"
             f"#define R3_METAL_COLOR_TEXTURE_FIELDS {int(color_field_sampler != 'manual')}\n"
@@ -925,13 +930,14 @@ def score_pairs(
     n_pairs = len(q) * len(counts) if dense else len(pq)
     if out is not None and (
         out.dtype != np.float32
-        or out.shape != (n_pairs, 20)
+        or out.shape != (n_pairs, N_SCORE_COLUMNS)
         or not out.flags.c_contiguous
         or not out.flags.writeable
     ):
-        raise ValueError("out must be writable contiguous float32 [pairs,20]")
+        raise ValueError(
+            f"out must be writable contiguous float32 [pairs,{N_SCORE_COLUMNS}]")
     if not n_pairs:
-        return np.empty((0, 20), np.float32) if out is None else out
+        return np.empty((0, N_SCORE_COLUMNS), np.float32) if out is None else out
     owned = context is None
     ctx = context or create_context(device_id)
     try:
@@ -1005,7 +1011,7 @@ def score_pairs(
                 pqu = ctx.put("pairs_q", pq)
                 pbu = ctx.put("pairs_b", pb)
             bs = ctx.buffer("library_self", len(counts) * 8)
-            output = ctx.buffer("scores", n_pairs * 80)
+            output = ctx.buffer("scores", n_pairs * _ROW_BYTES)
             jobs = ([("dense_pairs", [pqu, pbu], _u(len(q), len(counts)), n_pairs, 128)]
                     if dense else [])
             jobs += [
@@ -1090,7 +1096,7 @@ def score_pairs(
                 )
             error = ctx.put("error", _u(0))
             jobs.append(
-                ("check_scores", [output, error], _u(n_pairs * 20), n_pairs * 20, 128)
+                ("check_scores", [output, error], _u(n_pairs * N_SCORE_COLUMNS), n_pairs * N_SCORE_COLUMNS, 128)
             )
             # Self-overlap bound: opt-in, and nothing is dispatched when off.
             # UNVERIFIED: written on Linux, never compiled or run on Metal.
@@ -1134,7 +1140,7 @@ def score_pairs(
                     )
                 topk.ingest(output, pq, pb, len(counts), int(gid_base))
                 return None
-            values = output.read(np.dtype("float32"), [n_pairs, 20])
+            values = output.read(np.dtype("float32"), [n_pairs, N_SCORE_COLUMNS])
             if out is not None:
                 out[:] = values
                 return out
@@ -1155,7 +1161,7 @@ class MetalTopK:
     wants_dense = False
 
     def __init__(self, k, level, rank_col, context):
-        if int(k) != k or k <= 0 or rank_col not in range(20):
+        if int(k) != k or k <= 0 or rank_col not in range(N_SCORE_COLUMNS):
             raise ValueError("invalid K or ranking column")
         self.k, self.rank_col, self.context = int(k), int(rank_col), context
         self.device_level = level
@@ -1211,10 +1217,10 @@ class MetalTopK:
             old = self.states[qi]
             oldn = old[0] if old else 0
             n = nlib + oldn
-            joined = ctx.buffer("joined_scores", n * 80)
+            joined = ctx.buffer("joined_scores", n * _ROW_BYTES)
             ids = ctx.buffer("joined_ids", n * 8)
             mids = ctx.buffer("joined_mids", n * 8)
-            dummy = ctx.buffer("empty", 80)
+            dummy = ctx.buffer("empty", _ROW_BYTES)
             oldbufs = list(old[1:]) if old else [dummy] * 3
             jobs = [
                 (
@@ -1254,7 +1260,7 @@ class MetalTopK:
                     )
             keep = min(self.k, n)
             # Allocate fresh retained state: the old buffers remain inputs to join.
-            selected = ctx.native.allocate(keep * 80)
+            selected = ctx.native.allocate(keep * _ROW_BYTES)
             selectedids = ctx.native.allocate(keep * 8)
             selectedmids = ctx.native.allocate(keep * 8)
             jobs.append(
@@ -1276,10 +1282,10 @@ class MetalTopK:
         results = []
         for state in self.states:
             if state is None:
-                results.append((np.empty((0, 20), np.float32), np.empty(0, np.int64)))
+                results.append((np.empty((0, N_SCORE_COLUMNS), np.float32), np.empty(0, np.int64)))
                 continue
             n, scores, ids, _ = state
-            rows = scores.read(np.dtype("float32"), [n, 20])
+            rows = scores.read(np.dtype("float32"), [n, N_SCORE_COLUMNS])
             gids = ids.read(np.dtype("int64"), [n])
             valid = np.isfinite(rows[:, self.rank_col])
             results.append((rows[valid], gids[valid]))

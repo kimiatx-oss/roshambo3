@@ -63,7 +63,7 @@ def _thread_count(value) -> int:
 class CPUWorkerLocalTopKConfig:
     """Exact opt-in worker-local mode-3 top-K result configuration.
 
-    The selected score column ranks candidates; complete 20-column score/pose
+    The selected score column ranks candidates; complete score/pose
     rows and global IDs are returned per query. ``state_budget_bytes`` is a
     conservative planning estimate, not a strict allocator cap.
     """
@@ -89,7 +89,7 @@ class CPUWorkerLocalTopKConfig:
                 raise ValueError(f"{name} must be an integer >= {minimum}")
             object.__setattr__(self, name, int(integer))
         if self.rank_column >= N_SCORE_COLUMNS:
-            raise ValueError("rank_column must be in [0, 19]")
+            raise ValueError(f"rank_column must be in [0, {N_SCORE_COLUMNS - 1}]")
         if self.level not in ("conformer", "molecule"):
             raise ValueError("level must be 'conformer' or 'molecule'")
 
@@ -1195,7 +1195,7 @@ def score_pairs(
         check_stored_self: bool = True,
         **inert,
 ) -> Union[np.ndarray, list]:
-    """Score ``[n_pairs, 20]`` on the CPU.
+    """Score ``[n_pairs, N_SCORE_COLUMNS]`` on the CPU.
 
     ``library_self_timing`` is a caller-owned diagnostic dict for mode 3.
     It receives coarse shape/color library fallback elapsed spans and counts
@@ -1264,7 +1264,7 @@ def score_pairs(
     Pass a context-managed ``CPUComboExecutor`` with a matching worker count to
     reuse persistent native workers across synchronous calls. Calls using one
     executor serialize. ``row_sink`` is a native-only observer called once per
-    completed 20-column dense result row; its score pointer is borrowed only
+    completed dense result row; its score pointer is borrowed only
     for the callback, and workers never invoke Python callbacks.
     ``row_sink_only=True`` is the opt-in block path: it requires a native sink,
     suppresses pair-dense output allocation, and returns ``None`` after all

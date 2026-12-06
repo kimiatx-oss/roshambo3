@@ -10,6 +10,7 @@ from roshambo3.layout import color_view_from_counts, color_view_from_types
 from roshambo3.reference.color import (apply_pose_elementwise,
                                        fixed_pose_tolerance, score_columns)
 from roshambo3.reference.color_census import color_term_census
+from roshambo3.scores import N_SCORE_COLUMNS
 
 pytestmark = pytest.mark.skipif(not cpu.available(), reason="CPU extension absent")
 FIXTURE = Path(__file__).parent / "data/color_contract_fixture.npz"
@@ -59,7 +60,7 @@ def cases():
                          ids=lambda x: x if isinstance(x, str) else None)
 def test_fixed_pose_color_matches_independent_fixture(name, meta, case, record):
     kw = packed(case)
-    shape = np.zeros((1, 20), np.float32)
+    shape = np.zeros((1, N_SCORE_COLUMNS), np.float32)
     expected = dict(zip(record["scalar_columns"], case["columns"]))
     shape[0, 1] = expected["tanimoto_shape"]
     shape[0, 9] = 1.0
@@ -137,3 +138,20 @@ def test_mode2_preserves_shape_result_bits_and_mixing_zero_still_scores_color():
     for key, col in (("tanimoto_color", 2), ("overlap_color", 4),
                      ("self_color_query", 7), ("self_color_library", 8)):
         assert abs(float(mixed[0, col]) - oracle[key]) <= max(tol[key], 1e-7), key
+
+
+def test_the_rescore_refuses_a_shape_block_that_is_not_a_score_block():
+    """Rows are indexed at a fixed stride, so a block of another width (an old
+    20-column fixture) or another row count would be read and written out of
+    bounds and score garbage; it is refused instead."""
+    name, meta, case, record = next(cases())
+    kw = packed(case)
+    args = [kw[k] for k in ("query_coords", "query_types", "query_n_atoms",
+                            "library_coords", "library_counts",
+                            "pair_query_row", "pair_library_row",
+                            "interaction_r", "interaction_p")]
+    for bad in (np.zeros((1, N_SCORE_COLUMNS - 1), np.float32),
+                np.zeros((2, N_SCORE_COLUMNS), np.float32)):
+        with pytest.raises(ValueError, match="score rows"):
+            cpu.extension().rescore_scalar_color(
+                *args, bad, np.float32(meta["mixing"]), False, False)

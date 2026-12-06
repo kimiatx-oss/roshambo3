@@ -10,6 +10,7 @@ from cpu_test_capabilities import IS_ARM, RETAINED_COLOR_GRAIN
 from roshambo3.reference.color import MODE_COMBO_OPTIMAL
 
 from test_cpu_color_start_lanes import _population
+from roshambo3.scores import N_SCORE_COLUMNS
 
 
 cpu.extension()  # This test requires the built CPU extension.
@@ -133,7 +134,7 @@ def test_dense_observer_and_sink_only_match_exact_dense_reduction(threads, level
 
         sink_only = score(worker_local_topk=config)
         _assert_result(sink_only, expected, has_molecule_ids=True)
-        assert sink_only[1][0].shape == (0, 20)
+        assert sink_only[1][0].shape == (0, N_SCORE_COLUMNS)
         assert sink_only[1][1].shape == (0,)
     finally:
         if executor_context is not None:
@@ -183,7 +184,7 @@ def _assert_production_sink_only_parity(*, threads, color_grain,
 
     try:
         dense = cpu.score_pairs(**common, **kw)
-        assert dense.shape == (pair_count, 20)
+        assert dense.shape == (pair_count, N_SCORE_COLUMNS)
         expected = _dense_oracle(
             dense, kw["pair_query_row"], kw["pair_library_row"], gids,
             molecule_ids, kw["query_coords"].shape[0], 7, 0, "molecule")
@@ -333,7 +334,7 @@ def test_legacy_dense_call_and_keyword_binding_still_work(
                         call_legacy_native_abi)
     dense = cpu.score_pairs(**legacy_kwargs)
     assert isinstance(dense, np.ndarray)
-    assert dense.shape == (1, 20)
+    assert dense.shape == (1, N_SCORE_COLUMNS)
 
 
 def test_native_sink_only_guard_rejects_pair_ordering_grain_before_dispatch():
@@ -388,5 +389,5 @@ def test_zero_k_and_empty_pair_batch_return_well_shaped_query_results():
         **_options(), **kw)
     assert len(result) == kw["query_coords"].shape[0]
     for scores, out_gids in result:
-        assert scores.shape == (0, 20)
+        assert scores.shape == (0, N_SCORE_COLUMNS)
         assert out_gids.shape == (0,)

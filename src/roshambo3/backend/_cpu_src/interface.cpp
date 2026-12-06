@@ -1076,6 +1076,8 @@ py::array_t<float> score_pairs(
             // cols 16-19: the start-mode quaternion. Identity, as on the field
             // path, because the start rotation is folded into the reported pose.
             o(row, 16) = 1.0f;
+            // Exactly zero until a penalty field exists (doc/PENALTY_FIELD.md).
+            o(row, R3_COL_PENALTY_OVERLAP) = 0.0f;
         };
 
         for (py::ssize_t r = lo; r < hi; ++r) {

@@ -17,6 +17,7 @@ from tests.codec_fixtures import make_codec_fixture
 from tests.test_cpu_worker_owned_scan import (
     _compact_reference, _query_set, _reference_topk, _source,
 )
+from roshambo3.scores import N_SCORE_COLUMNS
 
 
 def _config(**kwargs):
@@ -42,7 +43,7 @@ def test_explicit_route_uses_existing_scan_without_sink_state(
     source, queries = inputs
     engine = Engine(backend=cpu)
     sink = sink_type(2, rank_col=1)
-    rows = np.zeros((1, 20), np.float32)
+    rows = np.zeros((1, N_SCORE_COLUMNS), np.float32)
     gids = np.array([9], np.int64)
     mids = np.array([70], np.int64)
     calls = []
@@ -73,7 +74,7 @@ def test_public_precision_policy_passes_fp32_auto_and_explicit_request(
     source, queries = inputs
     engine = Engine(backend=cpu)
     monkeypatch.setattr(engine_module.platform, "machine", lambda: "aarch64")
-    rows = np.zeros((1, 20), np.float32)
+    rows = np.zeros((1, N_SCORE_COLUMNS), np.float32)
     gids = np.array([9], np.int64)
     calls = []
 

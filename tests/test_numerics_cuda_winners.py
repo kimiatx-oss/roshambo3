@@ -3,6 +3,7 @@ import numpy as np
 import pytest
 from bench.numerics_cuda_winners import snapshot,gpu_inputs
 from bench.numerics_backends import seeded_panel
+from roshambo3.scores import N_SCORE_COLUMNS
 
 
 @pytest.fixture(scope='module')
@@ -77,7 +78,7 @@ def test_metadata_rejects_overlapping_outputs(live_cuda):
     with pytest.raises(ValueError,match='overlap'):
         live_cuda.score_pairs(**inputs,pose_search=PoseSearch.ANALYTIC,
             winning_starts=ids,start_objectives=objectives)
-    rows=np.empty((32,20),np.float32)
+    rows=np.empty((32,N_SCORE_COLUMNS),np.float32)
     with pytest.raises(ValueError,match='overlap'):
         live_cuda.score_pairs(**inputs,pose_search=PoseSearch.ANALYTIC,out=rows,
             winning_starts=rows.reshape(-1).view(np.int32)[:32])

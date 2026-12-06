@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 
 from bench.apple_silicon import LEGACY_CAPTURE_GIDS as GIDS
+from roshambo3.scores import N_SCORE_COLUMNS
 
 
 def distribution(values):
@@ -32,7 +33,7 @@ def compare(reference, candidate, reference_workers, candidate_workers):
                 if not np.array_equal(ag, bg):
                     raise ValueError(f"query {gid}/{mode} does not contain identical GIDs")
                 aa, bb = a["scores"][ai], b["scores"][bi]
-                if aa.shape[1] != 20 or bb.shape[1] != 20 or not (
+                if aa.shape[1] != N_SCORE_COLUMNS or bb.shape[1] != N_SCORE_COLUMNS or not (
                         np.isfinite(aa).all() and np.isfinite(bb).all()):
                     raise ValueError("invalid or nonfinite score/pose rows")
                 am, bm = a["mol_ids"][ai], b["mol_ids"][bi]
@@ -42,7 +43,7 @@ def compare(reference, candidate, reference_workers, candidate_workers):
                 result = {"mode": mode, "gid": gid, "n_pairs": len(ag),
                           "identical_rows": int(np.all(aa == bb, axis=1).sum()),
                           "bit_identical_rows": int(np.all(aa.view(np.uint32) == bb.view(np.uint32), axis=1).sum()),
-                          "columns": [distribution(delta[:, col]) for col in range(20)],
+                          "columns": [distribution(delta[:, col]) for col in range(N_SCORE_COLUMNS)],
                           "pose_translation_delta": distribution(np.linalg.norm(aa[:, 13:16] - bb[:, 13:16], axis=1)),
                           "start_quaternion_changed": int(np.any(aa[:, 16:20] != bb[:, 16:20], axis=1).sum())}
                 result["shape_score_strata"] = {}

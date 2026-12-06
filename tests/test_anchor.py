@@ -16,6 +16,7 @@ import pytest
 
 from roshambo3 import reference
 from roshambo3.metrics.floors import ARCHITECTURE_DELTA
+from roshambo3.scores import PENALTY_OVERLAP, widen_baseline
 
 FIXTURE = pathlib.Path(__file__).resolve().parents[1] / "tests/data/anchor_fixture.npz"
 
@@ -152,7 +153,7 @@ class TestTheFixtureMatchesTheRunningAnchor:
         someone learns to regenerate the fixture to silence it.
 
         So the assertion is now on BEHAVIOR, and it is strictly STRONGER than
-        what it replaced: bit-identical reproduction of all 20 committed
+        what it replaced: bit-identical reproduction of all committed
         columns, where the first version compared at the derived tolerance. The
         hash is reported as the explanation rather than used as the trigger --
         a hash change with identical scores is an additive source change; a
@@ -170,9 +171,14 @@ class TestTheFixtureMatchesTheRunningAnchor:
         s = cpu.score_pairs(steps=record["settings"]["steps"],
                             start_mode=record["settings"]["start_mode"],
                             **arrays)
-        identical = bool(np.all(s == z["scores"]))
+        # Pinned before the penalty column existed: widen it with its zero
+        # column, so a run with no penalty must match on all of them.
+        pinned = z["scores"]
+        if pinned.shape[1] == PENALTY_OVERLAP:
+            pinned = widen_baseline(pinned)
+        identical = bool(np.all(s == pinned))
         if not identical:
-            v = reference.per_pair_verdict(z["scores"][:, 1], s[:, 1])
+            v = reference.per_pair_verdict(pinned[:, 1], s[:, 1])
             if platform.machine().lower() != record["platform"]["machine"].lower():
                 # The committed fixture names its x86/libm platform. Retain
                 # the exact same-platform gate; use its declared p99 tolerance

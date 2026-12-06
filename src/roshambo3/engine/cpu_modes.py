@@ -172,6 +172,8 @@ def score_block(cpu, qc, qt, qn, coords, counts, pq, pl, r, p, context,
             qc, qt, qn, coords, counts, pq, pl, r, p, shaped,
             float(mixing), False, False, False, 0,
             context.color_self, None if handle is None else handle.color_self)
-        if not np.array_equal(rows[:, 9:20], shaped[:, 9:20]):
+        # Through the penalty column too: a rescore that dropped it would leave a
+        # row whose overlap is penalized and whose penalty volume reads zero.
+        if not np.array_equal(rows[:, 9:], shaped[:, 9:]):
             raise RuntimeError("color rescore changed shape-selected pose/start")
     return rows

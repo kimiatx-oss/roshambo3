@@ -25,6 +25,8 @@
 #include <stdexcept>
 #include <string>
 
+#include "../score_layout.h"
+
 #define CUDA_CHECK_ERROR(err) \
     do { \
         cudaError_t cudaErr = (err); \
