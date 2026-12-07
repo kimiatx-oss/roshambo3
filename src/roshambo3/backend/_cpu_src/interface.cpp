@@ -273,6 +273,16 @@ static const std::pair<const char*, const char*> kInertKnobs[] = {
     {"query_color_residency", "SM storage for the query's color plane"},
 };
 
+// The "no start was taken" marker in PairResult::tanimoto_shape is -1.0f (or
+// -infinity on the winner-only field arm). A taken start reports a real ratio,
+// which is >= 0 for any consistent input -- but the field arm selects on a
+// SAMPLED overlap that can undershoot below zero, giving a small NEGATIVE
+// ratio that is a genuine value. Testing `>= 0` therefore mistook that value
+// for the marker and passed it through un-recomputed, so under a Tversky such
+// a row reported a Tanimoto number. A real ratio cannot reach -1: that would
+// need an overlap more negative than the whole denominator.
+constexpr float kNoStartSentinel = -1.0f;
+
 void refuse_inert(const py::kwargs& kw) {
     const auto& inert = kInertKnobs;
 
@@ -930,7 +940,7 @@ py::array_t<float> score_pairs(
                     if (field_report_field_score && R.s_ab_field >= 0.0f) {
                         t_rep = similarity_ratio(similarity, R.s_ab_field,
                                                  R.s_aa, R.s_bb);
-                    } else if (t_rep >= 0.0f) {
+                    } else if (t_rep > kNoStartSentinel) {
                         t_rep = similarity_ratio(similarity, R.s_ab, R.s_aa,
                                                  R.s_bb);
                     }
@@ -1095,7 +1105,7 @@ py::array_t<float> score_pairs(
             if (field_report_field_score && res.s_ab_field >= 0.0f) {
                 t_rep = similarity_ratio(similarity, res.s_ab_field, res.s_aa,
                                          res.s_bb);
-            } else if (t_rep >= 0.0f) {
+            } else if (t_rep > kNoStartSentinel) {
                 // See the block path: the negative sentinel survives.
                 t_rep = similarity_ratio(similarity, res.s_ab, res.s_aa,
                                          res.s_bb);

@@ -572,6 +572,19 @@ void optimize_pairs(py::array_t<float> A, py::array_t<int> AT, py::array_t<int> 
     const int DV = 20;
     const bool field = (pose_search == 0);
 
+    // legacy_combo_gradient pins both channel weights to exactly 1, which is
+    // ROSHAMBO2's published weighting and has no meaning under a Tversky:
+    // combining the two would silently ignore the similarity in the descent
+    // direction while still reporting it in the score columns. Not reachable
+    // from cuda.score_pairs, which does not expose the flag; refused here
+    // because the extension can be called directly and an ignored knob is a
+    // silent wrong answer.
+    if (legacy_combo_gradient &&
+        !(sim_wa == 1.0f && sim_wb == 1.0f && sim_wc == -1.0f))
+        throw std::invalid_argument(
+            "legacy_combo_gradient is the Tanimoto weighting and cannot be "
+            "combined with a non-default similarity");
+
     // This call's counters, written to `call_stats` if the caller passed one.
     // Layout (int64): see the CALL_STATS_* constants and cuda.py's
     // `_CALL_STATS_FIELDS`, which must agree.

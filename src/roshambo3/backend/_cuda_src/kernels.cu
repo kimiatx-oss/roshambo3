@@ -1603,7 +1603,14 @@ __device__ void optimize_one(const EltA * molA, const TypeA * molA_type, int mol
             const int pref[ROSHAMBO3_PROBE_NPREFIX] = {0,1,2,3,5,10};
             #pragma unroll
             for(int j=0;j<ROSHAMBO3_PROBE_NPREFIX;++j){
-                if (k == pref[j]) probe_out[j] = vs[0] / (va[0]+vb[0]-vs[0]);
+                // The same ratio the final slot below reports. The tap used to
+                // hard-code the Tanimoto, so under a Tversky a probe row mixed
+                // the two. r3_sim_ratio's Tanimoto branch is the identical
+                // (a + b) - c and c/den, plus a den > 0 guard the old
+                // expression lacked, so a consistent input is unchanged.
+                if (k == pref[j])
+                    probe_out[j] = r3_sim_ratio(sim_wa, sim_wb, sim_wc,
+                                                vs[0], va[0], vb[0]);
             }
         }
 
