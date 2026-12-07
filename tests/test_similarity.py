@@ -247,7 +247,21 @@ class TestTheCpuScreenReportsIt:
 
     def test_the_default_still_reproduces_the_committed_fixture(self,
                                                                tanimoto_rows):
+        """Bit identity, but only where the fixture claims it.
+
+        The fixture was committed from an x86 libm and is NOT claimed bitwise
+        portable: `test_anchor` relaxes it to a p99 tolerance on any other
+        ISA. Asserting bytes here on an ARM or macOS runner would fail for
+        reasons that have nothing to do with the similarity, so this follows
+        the same rule and leaves the cross-platform question to `test_anchor`.
+        """
+        import json
+        import platform
         z = np.load("tests/data/anchor_fixture.npz", allow_pickle=True)
+        recorded = json.loads(str(z["record"]))["platform"]["machine"]
+        if platform.machine().lower() != recorded.lower():
+            pytest.skip(f"fixture was committed on {recorded}; bit identity is "
+                        "not claimed on this platform (see test_anchor)")
         assert np.array_equal(tanimoto_rows.view(np.uint8),
                               z["scores"].view(np.uint8))
 
@@ -432,3 +446,89 @@ class TestTheMixedDescentDirection:
             assert cos > 1 - 1e-6, f"{what} direction: cos {cos}"
             ratio = np.linalg.norm(a) / np.linalg.norm(n) / conv
             assert abs(ratio - 1.0) < 2e-3, f"{what} magnitude: {ratio}"
+
+
+def _one_sided_panel(empty: str, n=16, seed=3):
+    """A color panel where one side has NO color features at all.
+
+    `empty` is "query" or "library". The Tanimoto's guard reads a non-positive
+    denominator as "both sides empty"; a Tversky at X=0 or X=1 drops one
+    self-overlap from its denominator, so the same guard also fires when only
+    the side it divides by is empty. The score must still be a finite 0.
+    """
+    rng = np.random.default_rng(seed)
+    nat, nf = 8, 3
+    width = nat if empty == "query" else nat + nf
+    q = np.zeros((n, width, 4), np.float32)
+    q[:, :nat, :3] = rng.normal(0, 1.3, (n, nat, 3))
+    q[:, :, 3] = 1
+    b = np.zeros((n, nat + nf, 4), np.float32)
+    b[:, :nat, :3] = rng.normal(0, 1.1, (n, nat, 3))
+    b[:, nat:, :3] = rng.normal(0, 1.1, (n, nf, 3))
+    b[:, :, 3] = 1
+    if empty == "library":
+        # The layout is a contiguous heavy-atom prefix, then the color
+        # features, then zero-weight padding. A library with no features has
+        # NOTHING in the feature slots -- leaving coordinates and weights there
+        # is an occupied slot beyond n_real + n_color, which the loader refuses.
+        b[:, nat:, :] = 0.0
+    qt = np.zeros((n, width), np.int32)
+    if empty != "query":
+        qt[:, nat:] = [1, 1, 2]
+    counts = np.tile([nat, 2, 1], (n, 1)) if empty != "library" \
+        else np.tile([nat, 0, 0], (n, 1))
+    return dict(
+        query_coords=q, query_types=qt,
+        query_n_atoms=np.full(n, nat, np.int32),
+        library_coords=b, library_counts=counts.astype(np.uint8),
+        pair_query_row=np.arange(n, dtype=np.int32),
+        pair_library_row=np.arange(n, dtype=np.int32),
+        interaction_r=np.array([[0, 0, 0], [0, .8, 1.3], [0, 1.3, .7]], np.float32),
+        interaction_p=np.array([[0, 0, 0], [0, 1., .6], [0, .6, .9]], np.float32),
+    )
+
+
+class TestAnEmptyColorPlaneOnOneSide:
+    """The guard at the kernel, not just in the Python `evaluate`.
+
+    `test_an_empty_plane_guards_to_zero_rather_than_dividing` covers the Python
+    function. This drives the C++ ratio helpers, which have their own copy of
+    the guard and are what a screen actually runs.
+    """
+
+    @pytest.mark.parametrize("empty", ["query", "library"])
+    @pytest.mark.parametrize("x", [0.0, 0.5, 1.0])
+    @pytest.mark.parametrize("mode", ["RESCORE_AT_POSE", "COMBO_OPTIMAL"])
+    def test_it_is_a_finite_zero_never_nan(self, empty, x, mode):
+        from roshambo3.backend import cpu
+        from roshambo3.backend.spec import ColorMode
+        got = cpu.score_pairs(
+            color=True, mixing=0.5, steps=25, start_mode=1,
+            color_mode=getattr(ColorMode, mode),
+            similarity="tversky", tversky_weight=x,
+            **_one_sided_panel(empty))
+        assert np.isfinite(got).all(), "a one-sided empty plane produced NaN/Inf"
+        # nothing on one side to overlap with, whatever the denominator is
+        assert np.all(got[:, 2] == 0.0)
+        assert np.all(got[:, 4] == 0.0)
+
+
+class TestMode2IsIndependentOfTheSimilarityExceptTheRatios:
+    """Mode 2's pose is the shape-only pose, so the similarity can only change
+    columns 0 to 2. Asserted as byte identity over everything else -- the
+    volumes, the self-overlaps, the pose and the start -- because that is the
+    claim doc/COLOR_CONTRACT.md section 11 makes, and the shape-only version of
+    this test says nothing about the color volumes (columns 4, 7, 8)."""
+
+    @pytest.mark.parametrize("x", WEIGHTS)
+    def test_columns_3_to_19_do_not_move(self, x):
+        from roshambo3.backend import cpu
+        from roshambo3.backend.spec import ColorMode
+        panel = _color_panel()
+        common = dict(color=True, mixing=0.5, steps=25, start_mode=1,
+                      color_mode=ColorMode.RESCORE_AT_POSE, **panel)
+        base = cpu.score_pairs(**common)
+        got = cpu.score_pairs(similarity="tversky", tversky_weight=x, **common)
+        moved = [c for c in range(3, 20)
+                 if not np.array_equal(_bits(base[:, c]), _bits(got[:, c]))]
+        assert moved == [], f"X={x} moved columns {moved}"

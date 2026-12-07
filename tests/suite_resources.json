@@ -312,6 +312,18 @@
   "test_shared_cache.py": [],
   "test_sidecar_receipts.py": [],
   "test_similarity.py": [],
+  "test_similarity_cuda.py": [
+    "*"
+  ],
+  "test_similarity_fragment.py": [],
+  "test_similarity_metal.py": [
+    "test_shape_only_tversky_leaves_the_search_alone",
+    "test_color_and_combination_report_the_similarity",
+    "test_naming_the_tanimoto_is_the_same_as_not_naming_it",
+    "test_a_bad_similarity_is_refused_not_scored",
+    "test_mode_3_places_a_fragment_where_shape_cannot"
+  ],
+  "test_similarity_screen.py": [],
   "test_source_stamp.py": [],
   "test_source_stamp_without_git.py": [],
   "test_sqlite_source.py": [],

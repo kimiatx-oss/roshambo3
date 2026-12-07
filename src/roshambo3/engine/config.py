@@ -700,6 +700,15 @@ class ScreenConfig:
     without preparing their sink state. Dense/callback sinks are unsupported.
     """
 
+    def __post_init__(self):
+        # Refused when the config is built, not when the first block is scored.
+        # Without this a bad similarity or a stray weight surfaced only inside a
+        # backend, after the corpus was opened and the queries featurized -- on
+        # a large screen that is a long wait for an error that was knowable at
+        # the command line.
+        from .. import similarity as _similarity
+        _similarity.validate(self.similarity, self.tversky_weight)
+
     @property
     def color_mode(self) -> ColorMode:
         """Which of the three color modes this config names.
