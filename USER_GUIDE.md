@@ -563,21 +563,20 @@ corpus = r3.open_corpus("corpus")
 queries = r3.load_queries("query.sdf", backend="cuda")
 n_groups = len(corpus.group_table)
 parts = []
+sinks = []
 for device_id in range(2):
     groups = list(range(device_id, n_groups, 2))
     if not groups:
         continue
     engine = Engine(backend="cuda", device_id=device_id)
     try:
-        _, result = engine.run(
-            R3gSource(corpus, groups=groups), queries, ScreenConfig(),
-            TopK(k=1000),
-        )
-        parts.append(result)
+        sink = TopK(k=1000)
+        engine.run(R3gSource(corpus, groups=groups), queries, ScreenConfig(), sink)
+        sinks.append(sink)
     finally:
         engine.close()
 
-merged = TopK.merge(parts, k=1000)
+merged = TopK.merge_sinks(sinks, k=1000)
 ```
 
 `merged` contains one `(scores, ids)` pair per query. Each `Engine.run()`

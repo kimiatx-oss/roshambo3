@@ -206,7 +206,10 @@ def screen(queries: Union[PathLike, QuerySet, Sequence],
     both numbers, which is why the bound is applied here and not in the source.
 
     For several GPUs, run one :class:`Engine` per device over disjoint
-    ``groups`` and merge with :meth:`roshambo3.engine.TopK.merge`.
+    ``groups`` and merge the SINKS with
+    :meth:`roshambo3.engine.TopK.merge_sinks`, which also refuses sinks that
+    were scored under different similarities; :meth:`~roshambo3.engine.TopK.merge`
+    takes bare arrays and cannot see that.
 
     ``backend='cpu'`` selects CPU scoring. Supported color FIELD/IN_GRADIENT
     shape, fixed-pose color and combo requests use the fast worker route, with

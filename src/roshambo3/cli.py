@@ -107,6 +107,10 @@ def _cmd_screen(args) -> int:
           f"in {s.wall_s:.2f}s ({s.conformers_per_s:,.0f} conformers/s)",
           file=sys.stderr)
     print(f"  {args.k:,} best {args.level}s per query", file=sys.stderr)
+    if config.similarity != "tanimoto":
+        print(f"  scored with similarity={config.similarity} "
+              f"(X={config.tversky_weight:g}): scores are not bounded by 1",
+              file=sys.stderr)
     if args.level == "conformer":
         # Said out loud, because "-k 100" reads as "100 molecules" and is not.
         n = min(len(res[0]), 1000)
@@ -138,8 +142,14 @@ def _cmd_screen(args) -> int:
             names = (res.catalog.molecules(h.gids, columns=["ext_id", "smiles"])
                      if args.names else None)
             for i in range(min(len(h), args.head)):
+                # The key says which similarity the number is. The Tanimoto
+                # keeps its historical `shape=` so existing parsers are
+                # unaffected; anything else is named, because a Tversky score
+                # printed as `shape=1.0140` reads as an impossible Tanimoto.
+                key = ("shape" if h.similarity == "tanimoto"
+                       else f"{h.similarity}_shape")
                 line = (f"  gid={h.gids[i]}  mol_id={h.mol_id[i]}  "
-                        f"conf_idx={h.conf_idx[i]}  shape={h.tanimoto_shape[i]:.6f}")
+                        f"conf_idx={h.conf_idx[i]}  {key}={h.tanimoto_shape[i]:.6f}")
                 if names is not None:
                     line += (f"  ext_id={spreadsheet_safe_text(names['ext_id'][i])}"
                              f"  smiles={spreadsheet_safe_text(names['smiles'][i])}")

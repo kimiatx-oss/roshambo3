@@ -704,11 +704,9 @@ def score_pairs(
 
     stats = (np.zeros(len(_CALL_STATS_FIELDS), dtype=np.int64)
              if call_stats is not None else None)
-    # Which similarity the reported ratio is. Refused here rather than at the
-    # kernel so a bad name or weight has a reason attached, and refused for
-    # color/combination for the same reason the CPU backend does: `mixing`
-    # would no longer weight comparable quantities once the two channels have
-    # different ceilings.
+    # Which similarity the reported ratio is. Validated here rather than at the
+    # kernel so a bad name or weight has a reason attached. Color and
+    # combination honour it too.
     _similarity.validate(similarity, tversky_weight)
     # Color and combination honour the similarity on this backend too.
     _sim_wa, _sim_wb, _sim_wc = _similarity.coefficients(similarity,

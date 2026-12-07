@@ -708,6 +708,11 @@ class ScreenConfig:
         # the command line.
         from .. import similarity as _similarity
         _similarity.validate(self.similarity, self.tversky_weight)
+        # validate() accepts anything float() accepts, so "0.5" passed it. A
+        # string and a float of the same weight must not be different
+        # similarities to the merge guard, which compares by equality.
+        if self.tversky_weight is not None:
+            self.tversky_weight = float(self.tversky_weight)
 
     @property
     def color_mode(self) -> ColorMode:

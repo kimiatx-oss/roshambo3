@@ -127,21 +127,15 @@ def test_native_shape_default_still_matches_explicit_dense_ranking(tmp_path):
     np.testing.assert_array_equal(result[0][1], dense.gids[order])
 
 
-# An INDEPENDENT statement of what the worker route supports, deliberately not
-# imported from the engine.
-#
-# It was briefly changed to `from ...engine import _CPU_WORKER_CONFIG_FIELDS`
-# on the grounds that two literals which must agree are two things to forget.
-# That reasoning was wrong here, and it cost a real bug: importing the engine's
-# own set makes this test agree with the engine BY CONSTRUCTION, so a field
-# added to the whitelist without being implemented becomes undetectable. That
-# is exactly what happened -- `similarity` was whitelisted, the combo branch
-# never passed it, and this test could no longer notice.
-#
-# So the duplication is the point. A name added here without being implemented
-# fails test_each_changed_cuda_setting_refuses_by_name; a name implemented
-# without being added here fails the engine's own refusal. The two literals
-# disagreeing is the signal.
+# A second, hand-written statement of what the worker route supports, not
+# imported from the engine, so that widening the engine's whitelist needs a
+# second edit here. That is a speed bump, not a detector: someone who edits both
+# literals to add a name the route does not actually implement passes this
+# file's set checks. The thing that catches "whitelisted but not implemented"
+# is behavioral -- TestTheWorkerRouteHonoursTheSimilarity below scores with the
+# setting and compares against the oracle -- and it only covers names that have
+# such a test. (This is how `similarity` was once whitelisted while the combo
+# branch silently never passed it.)
 SUPPORTED = {
     "cpu_worker", "color", "mixing", "pose_search", "color_placement",
     "steps", "lr_t", "lr_q", "start_mode", "update_rule", "budget_override",

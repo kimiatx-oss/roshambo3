@@ -177,10 +177,13 @@ class TestTheSinkCarriesItAndMergeEnforcesIt:
 class TestTheTopKIsRankedOnTheSimilarity:
     """The ranked quantity really is the Tversky.
 
-    The plan's headline test for this feature, which was never written: the
-    top-K a screen returns must equal a re-rank of the unreduced dense scores by
-    the SAME column. Without it nothing shows the reducer saw Tversky values
-    rather than Tanimotos that were relabelled afterwards.
+    The top-K a screen returns must equal a re-rank of the unreduced dense
+    scores by the SAME column. What this does and does not show: on the CPU the
+    reducer ranks the column it is handed, so these tests catch a Tanimoto
+    being relabelled afterwards or the worker route dropping the setting. They
+    cannot catch a reducer that ranks something internal and unreported on a
+    backend where selection happens on the device; that is what the CUDA
+    device-vs-dense test in test_similarity_cuda.py is for.
     """
 
     @staticmethod
@@ -246,29 +249,27 @@ class TestTheTopKIsRankedOnTheSimilarity:
             ref = np.sort(dense.scores[qi, :, 0])[::-1][:4]
             np.testing.assert_allclose(rows[:4, 0], ref, rtol=2.5e-3)
 
-    def test_the_tversky_ranking_is_not_the_tanimoto_ranking(self, shape_inputs):
-        """Precondition for the test above meaning anything.
+    @pytest.mark.parametrize("x", [0.0, 0.2, 1.0])
+    def test_the_tversky_top_k_is_not_the_tanimoto_top_k(self, shape_inputs, x):
+        """Precondition for the tests above meaning anything, PER weight.
 
-        On a fixture where the two orderings coincide, 'top-K equals the
-        Tversky re-rank' would also hold for a reducer that ranked Tanimoto.
-        So require that at least one query orders differently under X=0 and X=1
-        than under the Tanimoto; if this fails the fixture is too small to
-        discriminate and the test above proves less than it appears to.
+        'Top-K equals the Tversky re-rank' would also hold for a reducer that
+        ranked Tanimoto, if the two top-k lists coincided on this fixture. So
+        for each X tested, at least one query must return a different top-4
+        (as an ordered list) under that X than under the Tanimoto. If this
+        fails the fixture cannot discriminate at that X.
         """
         fx, queries = shape_inputs
+        k = 4
         base = self._dense(fx, queries)
-        orders = {"tanimoto": [rank_order(base.scores[q, :, 0], base.gids)
-                               for q in range(base.scores.shape[0])]}
-        for x in (0.0, 1.0):
-            d = self._dense(fx, queries, similarity="tversky",
-                            tversky_weight=x)
-            orders[x] = [rank_order(d.scores[q, :, 0], d.gids)
-                         for q in range(d.scores.shape[0])]
-        differs = any(not np.array_equal(orders[x][q], orders["tanimoto"][q])
-                      for x in (0.0, 1.0)
-                      for q in range(len(orders[x])))
-        assert differs, ("the fixture cannot tell a Tversky ranking from a "
-                         "Tanimoto one; enlarge it")
+        d = self._dense(fx, queries, similarity="tversky", tversky_weight=x)
+        differs = [not np.array_equal(
+            rank_order(d.scores[q, :, 0], d.gids)[:k],
+            rank_order(base.scores[q, :, 0], base.gids)[:k])
+            for q in range(base.scores.shape[0])]
+        assert any(differs), (
+            f"at X={x} every query's top-{k} is the same under the Tversky as "
+            "under the Tanimoto; the fixture cannot tell them apart here")
 
 
 class TestTheCommandLine:

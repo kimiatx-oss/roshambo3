@@ -99,9 +99,38 @@ def test_no_ratio_in_the_shader_bypasses_the_similarity_helpers():
     source = _shader()
     assert len(re.findall(r"\btanimoto\(", source)) == 2
     assert re.search(r"return tanimoto\(v, a \+ b\);", source)
-    # the reported ratios, the selection key and the weights all use the helpers
-    assert len(re.findall(r"r3_sim_ratio\(", source)) >= 5
-    assert len(re.findall(r"r3_sim_weight\(", source)) >= 3
+    # the reported ratios, the selection key and the weights all use the helpers.
+    # Counted as CALLS: the definitions are excluded, or deleting a call site
+    # would be hidden by the definition that remains.
+    calls = lambda name: (len(re.findall(rf"\b{name}\(", source))  # noqa: E731
+                          - len(re.findall(rf"\bfloat {name}\(", source)))
+    assert calls("r3_sim_ratio") >= 4     # reported shape + color, selection x2
+    assert calls("r3_sim_weight") >= 2    # shape and color descent weights
+
+
+def _config(**kw):
+    from roshambo3.engine.config import ScreenConfig
+    return ScreenConfig(**kw)
+
+
+def test_screen_args_forwards_the_similarity():
+    """`screen_args` keeps a whitelist and builds a dict: two lists that must
+    agree. A name in the first and not the second is accepted and then dropped,
+    so a Tversky screen would be scored as a Tanimoto and labelled Tversky."""
+    got = metal.screen_args(_config(similarity="tversky", tversky_weight=0.25),
+                            32, 32, 32)
+    assert got["similarity"] == "tversky" and got["tversky_weight"] == 0.25
+    default = metal.screen_args(_config(), 32, 32, 32)
+    assert default["similarity"] == "tanimoto"
+    assert default["tversky_weight"] is None
+
+
+def test_what_screen_args_forwards_score_pairs_accepts():
+    import inspect
+    accepted = set(inspect.signature(metal.score_pairs).parameters)
+    forwarded = set(metal.screen_args(_config(similarity="tversky",
+                                              tversky_weight=0.5), 32, 32, 32))
+    assert not (forwarded - accepted), forwarded - accepted
 
 
 def test_the_default_weight_keeps_its_original_association():

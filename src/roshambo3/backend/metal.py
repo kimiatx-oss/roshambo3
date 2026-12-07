@@ -683,6 +683,12 @@ def screen_args(config, width, shape_width, color_offset, **unused):
         "budget_override",
         "color_field_min_sources",
         "color_field_spacing_a",
+        # `supported` and the dict returned below are TWO lists that must change
+        # together: whitelisting a name here without forwarding it there would
+        # accept the setting and then drop it, so a Tversky screen would be
+        # scored as a Tanimoto and labelled Tversky. Both names appear in both.
+        "similarity",
+        "tversky_weight",
     }
     for item in fields(config):
         if item.name not in supported and getattr(config, item.name) != getattr(
@@ -716,6 +722,8 @@ def screen_args(config, width, shape_width, color_offset, **unused):
         field_pad_a=config.field_pad_a,
         update_rule=config.update_rule,
         color_placement=config.color_placement,
+        similarity=config.similarity,
+        tversky_weight=config.tversky_weight,
         library_color_offset=color_offset if config.color else 0,
         **(
             dict(

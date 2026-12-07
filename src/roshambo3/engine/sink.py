@@ -150,6 +150,11 @@ class TopK:
         This is what makes multi-GPU a host-side concern. Top-N lists were
         measured to merge correctly even across heterogeneous hardware.
 
+        It takes bare result arrays, so it can check neither the ranking column
+        nor the similarity the parts were scored under: a Tversky list and a
+        Tanimoto list merge here without complaint and the result is ordered by
+        neither. :meth:`merge_sinks` has the sinks, and refuses both.
+
         ``rank_col`` **must match the column the parts were ranked on**. It
         cannot be inferred from the arrays -- every part carries all the score
         columns, so a list ranked on column 7 looks exactly like one ranked on

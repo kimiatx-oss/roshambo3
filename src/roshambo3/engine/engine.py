@@ -6,7 +6,8 @@ that keeps the GPU fed. It does not own the corpus (that is the source) or the
 result (that is the sink).
 
 **Multi-GPU is the caller's job, not this class's.** Run one engine per device
-over disjoint block ranges and merge with :meth:`TopK.merge`. ROSHAMBO2 split
+over disjoint block ranges and merge the sinks with
+:meth:`TopK.merge_sinks`. ROSHAMBO2 split
 work inside C++ under OpenMP, in two places that disagreed, and had to forbid
 the device top-K on more than one GPU because its state is per-device with its
 own atomics. Splitting here removes all three problems, and the determinism
@@ -425,8 +426,22 @@ class Engine:
         # and TopK.merge's guard reads it with getattr, so without this the
         # guard sees "tanimoto" on every sink and never refuses anything. It
         # was dead code until here.
-        sink.similarity = config.similarity
-        sink.tversky_weight = config.tversky_weight
+        try:
+            sink.similarity = config.similarity
+            sink.tversky_weight = config.tversky_weight
+        except AttributeError:
+            # A user sink with __slots__ or a frozen dataclass cannot be
+            # stamped. For the default that costs nothing -- an unstamped sink
+            # reads as the Tanimoto. For anything else it would silently
+            # recreate the dead guard: results labelled Tanimoto and merged
+            # with anything. Refuse instead.
+            if config.similarity != "tanimoto":
+                raise TypeError(
+                    f"{type(sink).__name__} cannot record which similarity it "
+                    f"was scored under (similarity={config.similarity!r}); give "
+                    "it settable `similarity` and `tversky_weight` attributes, "
+                    "or the results could not be told apart from a Tanimoto "
+                    "screen's.") from None
 
         if config.cpu_worker is not None:
             return self._run_cpu_worker_optin(
@@ -1704,9 +1719,6 @@ class Engine:
                     # ranked on the Tanimoto while reporting success.
                     similarity=config.similarity,
                     tversky_weight=config.tversky_weight,
-                    # Without these the combo branch of the worker route --
-                    # the DEFAULT production CPU path -- silently scored and
-                    # ranked on the Tanimoto while reporting success.
 
                     shape_backend=shape_backend, shape_grain=shape_grain,
                     shape_width=int(shape_width),
