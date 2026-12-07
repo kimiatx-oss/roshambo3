@@ -347,3 +347,45 @@ The independent fixed-pose final-rescore arithmetic variants
 (`final_rescore.hpp`; `R3_FINAL_RESCORE_MODE`, default 0) are disabled by
 default; when compiled explicitly they
 operate only on the all-start control path.
+
+## 11. The similarity
+
+Sections 5 to 7 state the contract for the Tanimoto. The reported ratio is one
+of a family: `C / (wa*A + wb*B + wc*C)` for three coefficients, with `A` the
+**query** self-overlap and `B` the library's. The Tanimoto is `(1, 1, -1)` and a
+Tversky of query weight `X` is `(X, 1-X, 0)`. `roshambo3.similarity` is the one
+definition; backends receive the three numbers rather than a name.
+
+**What does not change.** Columns 3 to 8 are the volumes and self-overlaps and
+do not depend on the similarity. In `shape_only` and `shape_pose_color_rescore`
+the pose, the winning start and every volume are therefore bit-identical across
+similarities, and only columns 0 to 2 differ -- each a pure function of the
+volume columns. That is asserted as byte identity, not a tolerance. In
+`combo_optimal` it does not hold: the similarity is part of the objective, so
+the poses can differ.
+
+**The guard (section 6) generalizes, and its reading weakens at the ends.**
+`den <= 0` still reports `0.0`. For the Tanimoto, or a Tversky with
+`0 < X < 1`, that means both sides are empty on the channel. At `X = 1` the
+denominator is `A` alone, so an empty *query* plane gives `den == 0` while the
+library may be far from empty (and at `X = 0` the converse). The answer is still
+a finite `0.0`, deliberately: "what fraction of the query is covered" has no
+answer for an empty query, and `0.0` ranks it last where `1.0` would rank it
+first.
+
+**Not bounded by 1.** A Tversky other than Dice can exceed 1. With
+`C <= sqrt(A*B)` the supremum is `1 / (2*sqrt(X*(1-X)))`, unbounded at `X = 0`
+and `X = 1`. `similarity.upper_bound` returns it.
+
+**The mode 3 channel weight.** Each channel's raw overlap derivative is weighted
+by that channel's own `dT/dC = (wa*A + wb*B) / den^2`: the Tanimoto's
+`(A+B)/(A+B-C)^2`, and `1/den` for any Tversky, a per-pair constant. The CPU
+applies that to raw derivatives. CUDA and Metal receive gradients already
+divided by the channel's `A + B`, so they apply the residual
+`(wa*A + wb*B) * (A+B) / den^2`: `((A+B)/den)^2` for the Tanimoto, and
+`(A+B)/den` -- not a square -- for a Tversky. The CPU direction is checked
+against the float64 oracle's central difference
+(`tests/test_similarity.py::TestTheMixedDescentDirection`); the GPU weights are
+checked behaviorally, by recovering a known pharmacophore alignment
+(`tests/test_similarity_fragment.py`, `tests/test_similarity_cuda.py`,
+`tests/test_similarity_metal.py`).

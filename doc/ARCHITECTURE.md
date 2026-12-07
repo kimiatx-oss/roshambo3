@@ -63,8 +63,12 @@ paths have their own pose and final-score contract tests.
 The overlap gradient accumulated by the scoring kernels is **negated**, so
 subtracting it ascends overlap. Production gradients use reduced coordinates
 and are normalized by the channel's self-overlap sum `S_AA + S_BB`.
-Combination optimization additionally weights the channels by the Tanimoto
-derivatives and mixing parameter. The unit-magnitude negative-gradient check in
+Combination optimization additionally weights the channels by the derivative
+`dT/dC` of the reported similarity and the mixing parameter. On the CPU that
+weight is applied to raw overlap derivatives; on CUDA and Metal the gradients
+arrive already divided by the channel's `S_AA + S_BB`, so the weight applied
+there is the residual `dT/dC` times that sum -- `(sum/den)^2` for the
+Tanimoto and `sum/den` for a Tversky, not a square. The unit-magnitude negative-gradient check in
 `tests/test_reference.py` uses an unnormalized diagnostic call, not the production
 normalization. Rotation components are space-frame half-angle generators from
 cross products, not derivatives with respect to four independent quaternion
@@ -267,7 +271,7 @@ degrees of freedom using a unit quaternion and three translation components.
 
 | cols | contents |
 |---|---|
-| 0-2 | tanimoto: combination, shape, color |
+| 0-2 | similarity: combination, shape, color (Tanimoto by default; [a Tversky on request](../USER_GUIDE.md#choosing-a-similarity)) |
 | 3-4 | overlap volume `V_AB`, overlap color |
 | 5-8 | self-overlaps: `V_AA`, `V_BB`, color query, color fit |
 | 9-12 | pose quaternion |
