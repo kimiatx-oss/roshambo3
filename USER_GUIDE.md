@@ -312,6 +312,12 @@ query. `mu` is a dimensionless multiplier on the wall; calibrate it against colu
 `GaussianWall` is the other producer; both take a receptor or raw coordinates.
 There is no command-line option for this yet; it is set through `ScreenConfig`.
 
+[`examples/penalty_litpcba.py`](examples/penalty_litpcba.py) is a complete worked
+example on a public target: a LIT-PCBA template ligand as the query and its own
+protein as the wall, a library embedded and prepared from the target's SMILES,
+and a sweep over `mu` that reports the wall volume of the top hits and the
+enrichment.
+
 The wall only reaches `pad_a` (12 Å by default, tapering over its last 4 Å) past
 each query's bounding box, and is zero beyond. If the library holds molecules
 much larger than the query, set `pad_a` so that `pad_a - taper_a` covers how far
