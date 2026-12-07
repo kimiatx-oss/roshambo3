@@ -228,12 +228,12 @@ the backend can consume its device score block directly and pass `None` to
 
 `Engine.make_topk` chooses the appropriate backend implementation, including
 Metal's device reducer. `DenseScores` assembles a
-`[n_queries, n_conformers, 20]` result in corpus order. It does not simply
+`[n_queries, n_conformers, 21]` result in corpus order. It does not simply
 concatenate the query-major rows from successive blocks.
 
 ### Score collection by backend
 
-On CUDA, scoring writes a device `[n_rows, 20]` block. A separate grid-stride
+On CUDA, scoring writes a device `[n_rows, 21]` block. A separate grid-stride
 top-K kernel reads it, admits rows above a running threshold with one
 `atomicAdd`, and periodically reselects with two stable radix sorts. Dense
 launches derive query/library row mappings from the launch dimensions; sparse
@@ -272,8 +272,8 @@ reported fallback statistics distinguish those routes.
 
 ## The score row
 
-A result row is fixed at 20 float32 columns (80 bytes): 9 scalars, 7 pose
-parameters, and the start-mode quaternion. The pose represents six rigid-body
+A result row is fixed at 21 float32 columns (84 bytes): 9 scalars, 7 pose
+parameters, the start-mode quaternion, and the penalty column. The pose represents six rigid-body
 degrees of freedom using a unit quaternion and three translation components.
 
 | cols | contents |

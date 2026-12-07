@@ -363,7 +363,7 @@ definition; backends receive the three numbers rather than a name.
 
 **What does not change.** In `shape_only` and `shape_pose_color_rescore` the
 search never reads the similarity: the pose, the winning start and every volume
-(columns 3 to 19) are bit-identical across similarities, and only columns 0 to 2
+(columns 3 to 20) are bit-identical across similarities, and only columns 0 to 2
 differ -- each a pure function of the volume columns. That is asserted as byte
 identity, not a tolerance. In `combo_optimal` none of this holds: the similarity
 is part of the objective, so poses, and with them the volumes, can differ.

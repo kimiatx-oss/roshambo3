@@ -200,7 +200,7 @@ def screen(queries: Union[PathLike, QuerySet, Sequence],
     call. ``None`` means
     :func:`roshambo3.engine.conformers_per_launch`, which takes the default
     and bounds it by what the device top-K's state will cost at *this* ``k``
-    and query count -- the state is ``n_queries * (k + 2 * launch) * 20``
+    and query count -- the state is ``n_queries * (k + 2 * launch) * 21``
     floats, so it grows with the panel as well as with the launch size, and its
     capacity is fixed on the first launch. This is the only place that knows
     both numbers, which is why the bound is applied here and not in the source.

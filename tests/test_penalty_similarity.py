@@ -18,10 +18,14 @@ and then divides as a Tanimoto regardless of what was asked -- a screen scored
 and labelled Tversky and ranked as a Tanimoto, with nothing failing. The two
 features were written independently and each looks complete alone.
 
-Search is unaffected by the similarity, as without a penalty: the penalty is
-merged into the field the search samples, both similarities are increasing in
-``V'`` at fixed ``A, B``, so the pose, the start and every volume must be
-bit-identical across similarities and only the ratio columns may differ.
+In shape-only (and mode 2, whose pose is the shape-only pose) the search is
+unaffected by the similarity, as without a penalty: the penalty is merged into
+the field the search samples and both similarities are increasing in ``V'`` at
+fixed ``A, B``, so the pose, the start and every volume are bit-identical across
+similarities and only the ratio columns differ. In mode 3 (color in the
+gradient) that is NOT so: the similarity is part of the objective, poses move,
+and with them every column; there the checks are that each ratio column is the
+requested similarity of its own volume columns.
 """
 import numpy as np
 import pytest
@@ -100,21 +104,78 @@ def test_cpu_penalized_rows_match_the_float64_oracle_under_a_tversky(anchor):
                                                          rel=5e-3, abs=5e-3)
 
 
-def test_the_two_similarities_feel_the_same_penalty_differently(anchor):
-    """The documented asymmetry, measured: at one mu the Tanimoto counts the
-    penalty in numerator AND denominator, a Tversky only in the numerator, so
-    the two lose different fractions of their un-penalized score."""
+def test_the_documented_sensitivity_to_the_penalty_holds_row_by_row(anchor):
+    """What the penalty COSTS a row, from that row's own columns.
+
+    With ``V'`` the reported overlap and ``E' = column 20`` the volume the wall
+    removed, the same pose scores ``(V' + E')`` un-penalized. Under a Tversky
+    the penalty's cost is exactly ``E' / (X*A + (1-X)*B)``; under the Tanimoto
+    it is ``E' (A+B) / (den_free * den_pen)`` -- larger by the denominator that
+    the subtraction also grew. Checked against both, so a Tversky that quietly
+    divided like a Tanimoto (or the reverse) fails.
+    """
     spec = PenaltySpec(_wall(), MU)
-    free = _cpu_rows(anchor, None, **_tversky(0.5))
-    walled = _cpu_rows(anchor, spec, **_tversky(0.5))
-    free_t, walled_t = _cpu_rows(anchor, None), _cpu_rows(anchor, spec)
-    hit = walled_t[:, PENALTY_OVERLAP] > 0
-    assert hit.any()
-    # Same pair, penalized vs not: how much of the score the wall removed.
-    lost_dice = 1.0 - walled[hit, 1].astype(np.float64) / np.maximum(free[hit, 1], 1e-9)
-    lost_tan = 1.0 - walled_t[hit, 1].astype(np.float64) / np.maximum(free_t[hit, 1], 1e-9)
-    assert np.isfinite(lost_dice).all() and np.isfinite(lost_tan).all()
-    assert not np.allclose(lost_dice, lost_tan, rtol=1e-3)
+    for x in (0.0, 0.3, 1.0):
+        rows = _cpu_rows(anchor, spec, **_tversky(x))
+        c = S.coefficients("tversky", x)
+        hit = rows[:, PENALTY_OVERLAP] > 0
+        assert hit.any()
+        a_, b_ = rows[hit, 5].astype(np.float64), rows[hit, 6].astype(np.float64)
+        v_pen = rows[hit, 3].astype(np.float64)
+        e = rows[hit, PENALTY_OVERLAP].astype(np.float64)
+        free = np.array([S.evaluate(v + ee, aa, bb, c)
+                         for v, ee, aa, bb in zip(v_pen, e, a_, b_)])
+        cost = free - rows[hit, 1].astype(np.float64)
+        np.testing.assert_allclose(cost, e / (x * a_ + (1 - x) * b_), rtol=2e-4)
+    rows = _cpu_rows(anchor, spec)
+    hit = rows[:, PENALTY_OVERLAP] > 0
+    a_, b_ = rows[hit, 5].astype(np.float64), rows[hit, 6].astype(np.float64)
+    v_pen = rows[hit, 3].astype(np.float64)
+    e = rows[hit, PENALTY_OVERLAP].astype(np.float64)
+    free = (v_pen + e) / (a_ + b_ - v_pen - e)
+    np.testing.assert_allclose(
+        free - rows[hit, 1].astype(np.float64),
+        e * (a_ + b_) / ((a_ + b_ - v_pen - e) * (a_ + b_ - v_pen)), rtol=2e-4)
+
+
+@pytest.mark.parametrize("grain", [0, 16])
+@pytest.mark.parametrize("x", [0.0, 1.0])
+def test_cpu_mode_3_ratio_columns_are_the_similarity_of_their_own_volumes(
+        anchor, grain, x):
+    """Mode 3 with a wall and a Tversky. Poses may differ from the Tanimoto
+    run (the similarity is in the objective), so nothing is compared across
+    runs: every ratio column must be the requested similarity of the volume
+    columns of the SAME row, and column 0 the exact mix."""
+    from tests.test_cpu_penalty_field import _combo_data
+    from roshambo3.reference.color import MODE_COMBO_OPTIMAL
+    data = _combo_data(anchor)
+    spec = PenaltySpec(_wall(), MU)
+    shape = dict(shape_backend="pipelined_field", shape_grain="library_atom",
+                 shape_width=8, field_spacing_angstrom=SPACING,
+                 field_padding_angstrom=8.)
+    evaluators = cpu.prepare_combo_shape_evaluators(
+        data["query_coords"], data["query_n_atoms"], penalty=spec, **shape)
+    shared = cpu.prepare_combo_shared_pose_queries(
+        data["query_coords"], data["query_types"], data["query_n_atoms"],
+        data["interaction_r"], data["interaction_p"],
+        shape_evaluators=evaluators, **shape)
+    rows = cpu.score_pairs(
+        **data, color=True, color_mode=MODE_COMBO_OPTIMAL, color_grain=grain,
+        steps=25, lr_q=.1, lr_t=lr_t_for_steps(25), start_mode=1, mixing=0.5,
+        threads=1, pose_contract="shared_fp32_reduced_v1",
+        shape_backend="pipelined_field", shape_grain="library_atom",
+        shape_width=8, shape_field_spacing_angstrom=SPACING,
+        shape_field_padding_angstrom=8., prepared_shared_pose_queries=shared,
+        prepared_shape_evaluators=evaluators, **_tversky(x))
+    c = S.coefficients("tversky", x)
+    assert np.isfinite(rows).all() and (rows[:, PENALTY_OVERLAP] > 0).any()
+    for row in rows:
+        shape_t = S.evaluate(float(row[3]), float(row[5]), float(row[6]), c)
+        color_t = S.evaluate(float(row[4]), float(row[7]), float(row[8]), c)
+        assert row[1] == pytest.approx(shape_t, rel=2e-5, abs=1e-6)
+        assert row[2] == pytest.approx(color_t, rel=2e-5, abs=1e-6)
+        assert row[0] == pytest.approx(0.5 * row[1] + 0.5 * row[2], rel=1e-5,
+                                       abs=1e-6)
 
 
 # ---------------------------------------------------------------------- CUDA

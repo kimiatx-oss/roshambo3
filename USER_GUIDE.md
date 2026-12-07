@@ -519,9 +519,9 @@ dense = r3.score_matrix("query.sdf", corpus, backend="cpu")
 dense.scores[0, 0]     # First query against conformer dense.gids[0]
 ```
 
-The array has shape `[n_queries, n_conformers, 20]` with float32 elements.
-Each pair requires 80 bytes; eight queries against one million conformers
-require 640 MB for scores alone. The default size guard is 4 GiB, adjustable
+The array has shape `[n_queries, n_conformers, 21]` with float32 elements.
+Each pair requires 84 bytes; eight queries against one million conformers
+require 672 MB for scores alone. The default size guard is 4 GiB, adjustable
 with `max_bytes`.
 
 ### Score columns and poses

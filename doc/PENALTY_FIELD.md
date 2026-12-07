@@ -46,6 +46,10 @@ V'_AB  = V_AB - mu * E
 T'     = V'_AB / (V_AA + V_BB - V'_AB)        guarded like every Tanimoto
 ```
 
+(Written for the Tanimoto, the default. Under a Tversky the same `V'_AB` is
+divided as `X*V_AA + (1-X)*V_BB`; see "The penalty under a Tversky" below, which
+also says which of the statements in this section stop holding.)
+
 * `W` is in cubic Angstrom per library atom. `mu >= 0` is dimensionless; the
   sign of the effect lives in the subtraction, so `W >= 0` is validated and a
   negative node is refused (it would be a reward).
@@ -210,10 +214,25 @@ removed, and it is identical under every similarity). **`T'` is not bounded
 below by -1** under a Tversky; the denominator does not grow with the
 penalty, so a heavy wall drives it as far negative as `mu*E / den` allows
 (`T' <= T` still holds, and `T'` is still not bounded above by 1 for `X != 0.5`).
-And **nothing about the search changes**: it maximizes `V - mu*E`, which is the
-argmax of both ratios at fixed `V_AA, V_BB`, so the pose, the start and columns
-3 to 20 are bit-identical across similarities and only columns 0 to 2 differ
-(`tests/test_penalty_similarity.py`).
+And, in shape-only and mode 2, **nothing about the search changes**: it
+maximizes `V - mu*E`, which is the argmax of both ratios at fixed
+`V_AA, V_BB`, so the pose, the start and columns 3 to 20 are bit-identical
+across similarities and only columns 0 to 2 differ
+(`tests/test_penalty_similarity.py`). **In mode 3 this does not hold**: the
+similarity is part of the objective there, so the poses differ and every column
+can with them. The shape channel's descent weight is `1/den` under a Tversky,
+a per-pair constant, but `(A+B)/den^2` under the Tanimoto, which depends on the
+pose; so the wall's pull relative to color changes with the similarity, and
+`mixing` needs recalibrating along with `mu`.
+
+Two limits. Scores are unbounded below under a Tversky, so anything downstream
+that treats `-1` or `[0, 1]` as special needs auditing. And the CPU does not
+bound `mu`: at `mu` around `1e10` or more a penalized ratio can round to exactly
+the `-1.0` the CPU's field arm uses for "no start was taken", and such a row is
+then reported as that marker rather than recomputed from its volumes (CUDA
+refuses `mu` past the half-precision range, so cannot reach it). No realistic
+weight is anywhere near this; it is recorded because the guard is a value, not a
+flag.
 
 ## 5. Modes
 

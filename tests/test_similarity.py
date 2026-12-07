@@ -447,9 +447,12 @@ class TestTheMixedDescentDirection:
                                  (a_trn, n_trn, 1.0 / float(COORD_SCALE),
                                   "translation")):
             assert np.linalg.norm(n) > 0, f"{what}: oracle gradient vanished"
-            cos = abs(float(np.dot(a, n)
-                            / (np.linalg.norm(a) * np.linalg.norm(n))))
-            assert cos > 1 - 1e-6, f"{what} direction: cos {cos}"
+            signed = float(np.dot(a, n)
+                           / (np.linalg.norm(a) * np.linalg.norm(n)))
+            # The kernel gradient is NEGATED (subtracting it ascends the
+            # score), the oracle's is the plain derivative: exactly opposite.
+            # Checked with its sign, so a flipped descent direction fails.
+            assert signed < -(1 - 1e-6), f"{what} direction: cos {signed}"
             ratio = np.linalg.norm(a) / np.linalg.norm(n) / conv
             assert abs(ratio - 1.0) < 2e-3, f"{what} magnitude: {ratio}"
 
