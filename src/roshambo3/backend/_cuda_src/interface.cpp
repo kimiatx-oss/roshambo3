@@ -407,6 +407,13 @@ struct QueryFieldKey {
     std::vector<int>   molA_num;
     std::vector<int>   molA_type;
     std::vector<float> rmat;
+    // The penalty field (doc/PENALTY_FIELD.md). The lattices are megabytes, so
+    // the key holds the SHA-256 digest of each one's exact content (computed
+    // once, in Python, when the lattice was built) rather than a copy, which a
+    // per-block comparison could not afford; the weight and spacing complete
+    // what the merged field is a function of. Empty: no penalty.
+    std::vector<std::string> pen_digest;
+    float pen_mu = 0.f;
 
     bool operator==(const QueryFieldKey & o) const {
         return n_q == o.n_q && NmolA == o.NmolA && D == o.D
@@ -417,7 +424,8 @@ struct QueryFieldKey {
             && spacing == o.spacing && pad == o.pad
             && color_spacing == o.color_spacing
             && molAs == o.molAs && molA_num == o.molA_num
-            && molA_type == o.molA_type && rmat == o.rmat;
+            && molA_type == o.molA_type && rmat == o.rmat
+            && pen_digest == o.pen_digest && pen_mu == o.pen_mu;
     }
 };
 
@@ -429,8 +437,11 @@ struct QueryFieldEntry {
     std::vector<cudaTextureObject_t> texs;
     std::vector<cudaArray_t>         carrays;
     std::vector<cudaTextureObject_t> ctexs;
+    // The penalty lattices alone, one device buffer of float4 nodes per query.
+    std::vector<void *>              pnodes;
     QueryField * d_fields = nullptr;
     QueryField * d_color_fields = nullptr;
+    QueryField * d_pen_fields = nullptr;
 };
 
 std::mutex g_field_cache_mu;
@@ -455,8 +466,11 @@ void field_cache_release_locked(QueryFieldEntry & e){
         if (e.ctexs[i]) cudaDestroyTextureObject(e.ctexs[i]);
     for (size_t i = 0; i < e.carrays.size(); ++i)
         if (e.carrays[i]) cudaFreeArray(e.carrays[i]);
+    for (size_t i = 0; i < e.pnodes.size(); ++i)
+        if (e.pnodes[i]) runtime::dfree(e.pnodes[i]);
     if (e.d_fields)       runtime::dfree(e.d_fields);
     if (e.d_color_fields) runtime::dfree(e.d_color_fields);
+    if (e.d_pen_fields)   runtime::dfree(e.d_pen_fields);
     e = QueryFieldEntry();
 }
 
@@ -566,10 +580,15 @@ void optimize_pairs(py::array_t<float> A, py::array_t<int> AT, py::array_t<int> 
                     // numerics change out of a default-path refactor. Last in
                     // the list so every existing caller is unaffected.
                     // See roshambo3.similarity.
-                    float sim_wa, float sim_wb, float sim_wc)
+                    float sim_wa, float sim_wb, float sim_wc,
+                    // None, or one penalty per query:
+                    // (origin[3] float64, spacing, values[nz,ny,nx] float32,
+                    //  gradients[nz,ny,nx,3] float32, mu, digest). FIELD pose
+                    // search only; doc/PENALTY_FIELD.md.
+                    py::object penalty)
 {
     const int D  = 4;
-    const int DV = 20;
+    const int DV = R3_N_SCORE_COLUMNS;
     const bool field = (pose_search == 0);
 
     // legacy_combo_gradient pins both channel weights to exactly 1, which is
@@ -700,6 +719,80 @@ void optimize_pairs(py::array_t<float> A, py::array_t<int> AT, py::array_t<int> 
     long NmolA  = molAs.shape(1);
     long NmolB  = B.shape(1);
     long n_q    = molAs.shape(0);
+
+    // --- the penalty field (doc/PENALTY_FIELD.md) -----------------------------
+    // One lattice per query, in the query's prepared frame, physical Angstrom.
+    // It is merged into the query field below, so the search reads one texture;
+    // the lattice alone is also kept, as a float32 texture, for the exact
+    // overlap reported at the winner. Only the FIELD pose search has a lattice
+    // to merge into, so the analytic search refuses it by name rather than
+    // ignoring it.
+    struct PenaltyRow {
+        double origin[3]; double spacing; int nodes[3];
+        py::array_t<float, py::array::c_style | py::array::forcecast> values, gradients;
+        std::string digest;
+    };
+    std::vector<PenaltyRow> pen_rows;
+    float pen_mu = 0.0f;
+    if (!penalty.is_none()){
+        if (!field)
+            throw std::invalid_argument(
+                "a penalty field requires the FIELD pose search; the analytic "
+                "search has no lattice to merge it into");
+        if (!py::isinstance<py::sequence>(penalty) ||
+            (size_t)py::len(penalty) != (size_t)n_q)
+            throw std::invalid_argument(
+                "penalty must be None or one penalty per query row");
+        py::sequence seq = py::reinterpret_borrow<py::sequence>(penalty);
+        pen_rows.reserve((size_t)n_q);
+        for (long q = 0; q < n_q; ++q){
+            py::object item = seq[(size_t)q];
+            if (item.is_none() || !py::isinstance<py::tuple>(item) || py::len(item) != 6)
+                throw std::invalid_argument(
+                    "a penalty is (origin, spacing, values, gradients, mu, digest) "
+                    "for every query row");
+            py::tuple t = py::reinterpret_borrow<py::tuple>(item);
+            PenaltyRow r;
+            auto origin = py::array_t<double, py::array::c_style | py::array::forcecast>::ensure(t[0]);
+            r.values    = py::array_t<float, py::array::c_style | py::array::forcecast>::ensure(t[2]);
+            r.gradients = py::array_t<float, py::array::c_style | py::array::forcecast>::ensure(t[3]);
+            if (!origin || origin.ndim() != 1 || origin.shape(0) != 3
+                || !r.values || r.values.ndim() != 3 || !r.gradients
+                || r.gradients.ndim() != 4 || r.gradients.shape(3) != 3
+                || r.gradients.shape(0) != r.values.shape(0)
+                || r.gradients.shape(1) != r.values.shape(1)
+                || r.gradients.shape(2) != r.values.shape(2))
+                throw std::invalid_argument(
+                    "penalty origin must be [3], values [nz,ny,nx], gradients "
+                    "[nz,ny,nx,3]");
+            for (int a = 0; a < 3; ++a) r.origin[a] = origin.data()[a];
+            r.spacing = t[1].cast<double>();
+            r.nodes[0] = (int)r.values.shape(2);
+            r.nodes[1] = (int)r.values.shape(1);
+            r.nodes[2] = (int)r.values.shape(0);
+            const float mu_q = t[4].cast<float>();
+            if (q == 0) pen_mu = mu_q;
+            else if (mu_q != pen_mu)
+                throw std::invalid_argument("every penalty row must carry the same mu");
+            r.digest = t[5].cast<std::string>();
+            if (!(std::isfinite(r.spacing) && r.spacing > 0.0)
+                || std::fabs(r.spacing - (double)field_spacing_a) > 1e-5*(double)field_spacing_a)
+                throw std::invalid_argument(
+                    "penalty lattice spacing does not match the field spacing");
+            for (int a = 0; a < 3; ++a)
+                if (r.nodes[a] < 2 || !std::isfinite(r.origin[a]))
+                    throw std::invalid_argument(
+                        "penalty lattice needs at least two nodes per axis and a "
+                        "finite origin");
+            // The O(nodes) checks on the VALUES run where the field is built
+            // (once per cache miss), not here, which every block launch passes.
+            pen_rows.push_back(std::move(r));
+        }
+        if (!(std::isfinite(pen_mu) && pen_mu >= 0.0f))
+            throw std::invalid_argument("penalty mu must be finite and non-negative");
+        if (!(pen_mu > 0.0f)) pen_rows.clear();   // mu = 0 is the baseline: no merge
+    }
+    const bool penalized = !pen_rows.empty();
     // The library array is padded up to a whole number of 32-row tiles, so its
     // row count is NOT the library count. BCNT is never tiled -- it is one
     // 8-byte record per conformer -- so it is the authority on how many targets
@@ -1132,6 +1225,8 @@ void optimize_pairs(py::array_t<float> A, py::array_t<int> AT, py::array_t<int> 
     std::vector<cudaArray_t>         cfield_arrays;
     std::vector<cudaTextureObject_t> cfield_texs;
     QueryField * d_color_fields = nullptr;
+    std::vector<void *>              pfield_nodes;
+    QueryField * d_pen_fields = nullptr;
     const bool build_color_fields =
         field && optim_color && color_placement == COLOR_PLACEMENT_IN_GRADIENT
         && color_field_min_sources > 0;
@@ -1156,6 +1251,10 @@ void optimize_pairs(py::array_t<float> A, py::array_t<int> AT, py::array_t<int> 
         fkey.molA_num.assign(ptr_molA_num, ptr_molA_num + (size_t)n_q);
         fkey.molA_type.assign(ptr_molA_type, ptr_molA_type + (size_t)n_q*NmolA);
         fkey.rmat.assign(ptr_rmat, ptr_rmat + (size_t)N_features*N_features);
+        if (penalized){
+            for (const PenaltyRow & r : pen_rows) fkey.pen_digest.push_back(r.digest);
+            fkey.pen_mu = pen_mu;
+        }
 
         std::lock_guard<std::mutex> g(g_field_cache_mu);
         auto it = g_field_cache.find((int)device_id);
@@ -1163,7 +1262,9 @@ void optimize_pairs(py::array_t<float> A, py::array_t<int> AT, py::array_t<int> 
             const QueryFieldEntry & e = it->second;
             field_arrays = e.arrays; field_texs = e.texs;
             cfield_arrays = e.carrays; cfield_texs = e.ctexs;
+            pfield_nodes = e.pnodes;
             d_fields = e.d_fields; d_color_fields = e.d_color_fields;
+            d_pen_fields = e.d_pen_fields;
             field_from_cache = true;
             ++g_field_cache_hits;
         } else {
@@ -1179,21 +1280,88 @@ void optimize_pairs(py::array_t<float> A, py::array_t<int> AT, py::array_t<int> 
         field_texs.assign((size_t)n_q, (cudaTextureObject_t)0);
         size_t max_nodes = 0;
         std::vector<FieldGeometry> geoms((size_t)n_q);
+        // The penalty, when there is one: its lattice's geometry in the reduced
+        // frame, and its origin's node index inside the merged lattice. The
+        // merged lattice replaces the query's own in `geoms`.
+        std::vector<FieldGeometry> pgeoms(penalized ? (size_t)n_q : 0);
+        std::vector<int> poffs(penalized ? 3*(size_t)n_q : 0);
+        std::vector<QueryField> h_pen(penalized ? (size_t)n_q : 0);
         for (long q = 0; q < n_q; ++q){
             geoms[q] = plan_field_lattice(ptr_molAs + (size_t)q*NmolA*D,
                                           ptr_molA_num[q], (int)NmolA,
                                           field_spacing_a, field_pad_a);
+            if (penalized){
+                const PenaltyRow & r = pen_rows[(size_t)q];
+                const double s = (double)ROSHAMBO3_COORD_SCALE;
+                FieldGeometry GP;
+                GP.hs = geoms[q].hs;   // the same expression the query box used
+                GP.ox = (float)(r.origin[0]*s); GP.oy = (float)(r.origin[1]*s);
+                GP.oz = (float)(r.origin[2]*s);
+                GP.nx = r.nodes[0]-1; GP.ny = r.nodes[1]-1; GP.nz = r.nodes[2]-1;
+                pgeoms[(size_t)q] = GP;
+                geoms[q] = plan_field_lattice_penalized(geoms[q], GP, &poffs[3*(size_t)q]);
+            }
             size_t nn = (size_t)(geoms[q].nx+1)*(geoms[q].ny+1)*(geoms[q].nz+1);
             if (nn > max_nodes) max_nodes = nn;
         }
+        if (penalized) pfield_nodes.assign((size_t)n_q, (void *)nullptr);
         void * d_nodes = nullptr;
         CUDA_CHECK_ERROR(runtime::dmalloc(&d_nodes, max_nodes*8));   // half4
         cudaChannelFormatDesc ch = cudaCreateChannelDescHalf4();
         for (long q = 0; q < n_q; ++q){
             const FieldGeometry G = geoms[q];
             const int NX = G.nx+1, NY = G.ny+1, NZ = G.nz+1;
-            build_query_field(d_molAs + (size_t)q*NmolA*D, ptr_molA_num[q],
-                              (int)NmolA, G, d_nodes, device_id);
+            if (penalized){
+                // The penalty lattice in the reduced frame, float32 nodes
+                // [W/PREF, d/du (W/PREF)], mu NOT applied: it is merged into the
+                // search field here and kept alone as a float32 texture, which is
+                // what the exact overlap at the winner samples.
+                const PenaltyRow & r = pen_rows[(size_t)q];
+                const FieldGeometry GP = pgeoms[(size_t)q];
+                const size_t nn_p = (size_t)r.nodes[0]*r.nodes[1]*r.nodes[2];
+                std::vector<float> hp(nn_p*4);
+                const float vscale = 1.0f/ROSHAMBO3_SHAPE_PREFACTOR;
+                const float gscale = (float)(1.0/((double)ROSHAMBO3_SHAPE_PREFACTOR
+                                                  *(double)ROSHAMBO3_COORD_SCALE));
+                const float * vp = r.values.data();
+                const float * gp = r.gradients.data();
+                for (size_t i = 0; i < nn_p; ++i)
+                    if (!std::isfinite(vp[i]) || vp[i] < 0.0f)
+                        throw std::invalid_argument(
+                            "penalty values must be finite and non-negative");
+                for (size_t i = 0; i < 3*nn_p; ++i)
+                    if (!std::isfinite(gp[i]))
+                        throw std::invalid_argument("penalty gradients must be finite");
+                for (size_t i = 0; i < nn_p; ++i){
+                    hp[4*i+0] = vp[i]*vscale;
+                    hp[4*i+1] = gp[3*i+0]*gscale;
+                    hp[4*i+2] = gp[3*i+1]*gscale;
+                    hp[4*i+3] = gp[3*i+2]*gscale;
+                }
+                void * d_pen_nodes = nullptr;
+                CUDA_CHECK_ERROR(runtime::dmalloc(&d_pen_nodes, nn_p*16));
+                CUDA_CHECK_ERROR(cudaMemcpy(d_pen_nodes, hp.data(), nn_p*16,
+                                            cudaMemcpyHostToDevice));
+                build_query_field_penalized(d_molAs + (size_t)q*NmolA*D,
+                                            ptr_molA_num[q], (int)NmolA, G,
+                                            (const float4 *)d_pen_nodes, GP,
+                                            &poffs[3*(size_t)q], pen_mu, d_nodes,
+                                            device_id);
+                // The lattice alone stays on the device as raw float32 nodes and is
+                // sampled in software at the winner (sample_penalty_value): the
+                // reported penalty is then the lattice's own trilinear
+                // interpolant, as on the CPU, not a hardware filter's.
+                pfield_nodes[(size_t)q] = d_pen_nodes;
+                QueryField pd;
+                pd.tex = (unsigned long long)d_pen_nodes;
+                pd.ox = GP.ox; pd.oy = GP.oy; pd.oz = GP.oz;
+                pd.inv_hs = 1.0f/GP.hs;
+                pd.nx = GP.nx; pd.ny = GP.ny; pd.nz = GP.nz;
+                h_pen[(size_t)q] = pd;
+            } else {
+                build_query_field(d_molAs + (size_t)q*NmolA*D, ptr_molA_num[q],
+                                  (int)NmolA, G, d_nodes, device_id);
+            }
             cudaArray_t arr = nullptr;
             cudaExtent ext = make_cudaExtent(NX, NY, NZ);
             CUDA_CHECK_ERROR(cudaMalloc3DArray(&arr, &ch, ext, 0));
@@ -1228,6 +1396,13 @@ void optimize_pairs(py::array_t<float> A, py::array_t<int> AT, py::array_t<int> 
         CUDA_CHECK_ERROR(cudaMemcpy(d_fields, h_fields.data(),
                                     (size_t)n_q*sizeof(QueryField),
                                     cudaMemcpyHostToDevice));
+        if (penalized){
+            CUDA_CHECK_ERROR(runtime::dmalloc((void **)&d_pen_fields,
+                                              (size_t)n_q*sizeof(QueryField)));
+            CUDA_CHECK_ERROR(cudaMemcpy(d_pen_fields, h_pen.data(),
+                                        (size_t)n_q*sizeof(QueryField),
+                                        cudaMemcpyHostToDevice));
+        }
     }
 
     // --- one color field per (query, served plane) ---------------------------
@@ -1339,7 +1514,9 @@ void optimize_pairs(py::array_t<float> A, py::array_t<int> AT, py::array_t<int> 
         e.valid = true; e.device_id = (int)device_id; e.key = fkey;
         e.arrays = field_arrays; e.texs = field_texs;
         e.carrays = cfield_arrays; e.ctexs = cfield_texs;
+        e.pnodes = pfield_nodes;
         e.d_fields = d_fields; e.d_color_fields = d_color_fields;
+        e.d_pen_fields = d_pen_fields;
         field_from_cache = true;      // the cache owns them now; do not destroy
     }
 
@@ -1456,7 +1633,8 @@ void optimize_pairs(py::array_t<float> A, py::array_t<int> AT, py::array_t<int> 
             stream_min_blocks_per_sm, query_color_residency,                   \
             query_shape_width ? query_shape_width : (int)NmolA,                \
             color_ballot, library_shape_width, tile_mode,                   \
-            d_winning_starts, d_start_objectives)
+            d_winning_starts, d_start_objectives,                           \
+            d_pen_fields, pen_mu)
         if (lib_i16) R3_LAUNCH_FIELD((const short *)d_molBs);
         else         R3_LAUNCH_FIELD((const float *)d_molBs);
         #undef R3_LAUNCH_FIELD
@@ -1788,7 +1966,8 @@ PYBIND11_MODULE(_roshambo3_cuda, m) {
           py::arg("winning_starts") = py::none(),
           py::arg("start_objectives") = py::none(),
           py::arg("sim_wa") = 1.0f, py::arg("sim_wb") = 1.0f,
-          py::arg("sim_wc") = -1.0f);
+          py::arg("sim_wc") = -1.0f,
+          py::arg("penalty") = py::none());
 
     // ---- the device-resident top-K -----------------------------------------
     // One object per (screen, device). Hand `.handle` to
@@ -1798,7 +1977,7 @@ PYBIND11_MODULE(_roshambo3_cuda, m) {
     py::class_<TopKHandle>(m, "DeviceTopK")
         .def(py::init<int,int,int,int,bool,int>(),
              py::arg("n_query"), py::arg("k"), py::arg("rank_col") = 0,
-             py::arg("dv") = 20, py::arg("keep_cols") = true, py::arg("device_id") = 0)
+             py::arg("dv") = R3_N_SCORE_COLUMNS, py::arg("keep_cols") = true, py::arg("device_id") = 0)
         .def_property_readonly("handle", [](TopKHandle & s){
              return (std::uintptr_t)s.p; })
         .def_property_readonly("n_query", [](TopKHandle & s){ return topk_n_query(s.p); })
@@ -1856,7 +2035,7 @@ PYBIND11_MODULE(_roshambo3_cuda, m) {
     py::class_<MoleculeTopKHandle>(m, "DeviceMoleculeTopK")
         .def(py::init<int,int,int,int,bool,int,long>(),
              py::arg("n_query"), py::arg("k"), py::arg("rank_col") = 0,
-             py::arg("dv") = 20, py::arg("keep_cols") = true,
+             py::arg("dv") = R3_N_SCORE_COLUMNS, py::arg("keep_cols") = true,
              py::arg("device_id") = 0, py::arg("max_block_conformers") = 4096)
         .def_property_readonly("handle", [](MoleculeTopKHandle & s){
              return (std::uintptr_t)s.p; })
@@ -2266,6 +2445,8 @@ PYBIND11_MODULE(_roshambo3_cuda, m) {
     }, "number of visible CUDA devices, or 0");
 
     // ---- the build stamp ---------------------------------------------------
+    m.attr("__n_score_columns__")     = R3_N_SCORE_COLUMNS;
+    m.attr("__supports_penalty__")    = true;
     m.attr("__build_type__")          = ROSHAMBO3_BUILD_TYPE;
     m.attr("__git_sha__")             = ROSHAMBO3_GIT_SHA;
     // BESIDE the commit, never instead of it -- archived run records key on

@@ -6,6 +6,7 @@ import pytest
 from roshambo3.backend import cpu
 from roshambo3.reference.color import MODE_COMBO_OPTIMAL
 from cpu_test_capabilities import RETAINED_COLOR_GRAIN
+from roshambo3.scores import N_SCORE_COLUMNS
 
 
 pytestmark = pytest.mark.skipif(not cpu.available(), reason="CPU extension absent")
@@ -149,7 +150,7 @@ def test_default_and_explicit_shared_pose_are_byte_identical_for_every_grain(
     prepared_scores, prepared_stats = _score(
         data, grain=grain, prepared=prepared)
 
-    assert default_scores.shape == (3, 20)
+    assert default_scores.shape == (3, N_SCORE_COLUMNS)
     assert np.isfinite(default_scores).all()
     _assert_bytes_equal(default_scores, prepared_scores, "score rows")
     _assert_bytes_equal(default_stats["winning_starts"],

@@ -45,6 +45,7 @@ def score_panel(meta, data, *, backend='cpu', lane='shape', fault=None):
     from bench.numerics_backends import verified_build
     from bench.screening_regression import config_for
     from roshambo3.numerics import WIRE_QUANT_STEP
+    from roshambo3.scores import N_SCORE_COLUMNS
     from roshambo3.optimizer import lr_t_for_steps
     from roshambo3.backend import cpu, cuda
     from roshambo3.backend.spec import PoseSearch, ColorPlacement, CoordResidency
@@ -151,7 +152,7 @@ def score_panel(meta, data, *, backend='cpu', lane='shape', fault=None):
         else:
             rows = cuda.score_pairs(**inputs, **launch, check_self_overlap_bound=True)
     rows = np.asarray(rows)
-    if rows.shape != (n, 20) or not np.isfinite(rows).all():
+    if rows.shape != (n, N_SCORE_COLUMNS) or not np.isfinite(rows).all():
         raise ValueError('native scorer returned incomplete/nonfinite rows')
     scores = rows[:, 0 if color else 1].astype(np.float32)
     extension = module.extension()

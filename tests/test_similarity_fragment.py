@@ -73,10 +73,10 @@ class TestThePoseIsRecovered:
         rescore, dist, _ = _run(arm, color=True,
                                 color_mode=MODE_SHAPE_POSE_COLOR_RESCORE,
                                 mixing=0.5, **TVERSKY)
-        # pose, start quaternion and every volume: all of 9-19 are the search
+        # pose, start quaternion, every volume and the penalty column: all of 9 onward
         np.testing.assert_array_equal(
-            np.ascontiguousarray(shape[:, 9:20]).view(np.uint8),
-            np.ascontiguousarray(rescore[:, 9:20]).view(np.uint8))
+            np.ascontiguousarray(shape[:, 9:]).view(np.uint8),
+            np.ascontiguousarray(rescore[:, 9:]).view(np.uint8))
         assert recovered_fraction(dist) <= SHAPE_ONLY_CEILING
 
 

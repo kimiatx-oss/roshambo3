@@ -24,6 +24,7 @@ import math
 import numpy as np
 import pytest
 
+from roshambo3.scores import N_SCORE_COLUMNS
 from roshambo3 import similarity as S
 from roshambo3.reference.overlap import tanimoto
 
@@ -190,7 +191,7 @@ class TestTheCpuScreenReportsIt:
         got = cpu.score_pairs(similarity="tversky", tversky_weight=x, **panel)
         if np.array_equal(_bits(tanimoto_rows[:, 2:]), _bits(got[:, 2:])):
             return
-        moved = [c for c in range(2, 20)
+        moved = [c for c in range(2, N_SCORE_COLUMNS)
                  if not np.array_equal(_bits(tanimoto_rows[:, c]),
                                        _bits(got[:, c]))]
         pytest.fail(f"X={x} moved columns {moved}: the similarity must not "
@@ -262,8 +263,13 @@ class TestTheCpuScreenReportsIt:
         if platform.machine().lower() != recorded.lower():
             pytest.skip(f"fixture was committed on {recorded}; bit identity is "
                         "not claimed on this platform (see test_anchor)")
-        assert np.array_equal(tanimoto_rows.view(np.uint8),
-                              z["scores"].view(np.uint8))
+        # The fixture predates the penalty column: compare the columns that
+        # existed, and require the new one to be exactly zero.
+        from roshambo3.scores import BASELINE_COLUMNS, PENALTY_OVERLAP
+        assert np.array_equal(
+            np.ascontiguousarray(tanimoto_rows[:, BASELINE_COLUMNS]).view(np.uint8),
+            z["scores"].view(np.uint8))
+        assert not tanimoto_rows[:, PENALTY_OVERLAP].any()
 
 
 class TestItRefusesRatherThanReportingSomethingElse:
@@ -529,6 +535,6 @@ class TestMode2IsIndependentOfTheSimilarityExceptTheRatios:
                       color_mode=ColorMode.RESCORE_AT_POSE, **panel)
         base = cpu.score_pairs(**common)
         got = cpu.score_pairs(similarity="tversky", tversky_weight=x, **common)
-        moved = [c for c in range(3, 20)
+        moved = [c for c in range(3, N_SCORE_COLUMNS)
                  if not np.array_equal(_bits(base[:, c]), _bits(got[:, c]))]
         assert moved == [], f"X={x} moved columns {moved}"

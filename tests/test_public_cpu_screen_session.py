@@ -14,6 +14,7 @@ from roshambo3.numerics import WIRE_QUANT_STEP
 from tests.test_cpu_worker_public_optin import _config
 from tests.test_cpu_worker_owned_scan import _query_set, _source
 from tests.codec_fixtures import make_codec_fixture
+from roshambo3.scores import N_SCORE_COLUMNS
 
 
 def _color_generator(fx):
@@ -291,7 +292,7 @@ def test_cpu_shape_facade_stays_shape_and_uses_fast_reduction(inputs, monkeypatc
     molecules = screen(query, fx.corpus, config=config, engine=engine,
         workers=1, level="molecule", k=2, prefetch_depth=0)
     assert molecules.stats.cpu_scan["mode"] == "shape"
-    assert molecules.hits[0].scores.shape == (2, 20)
+    assert molecules.hits[0].scores.shape == (2, N_SCORE_COLUMNS)
     engine.close()
 
 
@@ -309,7 +310,7 @@ def test_cuda_default_translation_unchanged(inputs, monkeypatch):
             self.backend = SimpleNamespace(__name__="roshambo3.backend.cuda")
         def run(self, source, queries, cfg, sink):
             assert source.tile and cfg is config and type(sink) is TopK
-            return ScreenStats(), [(np.zeros((0,20), np.float32),
+            return ScreenStats(), [(np.zeros((0, N_SCORE_COLUMNS), np.float32),
                 np.zeros(0, np.int64)) for _ in range(queries.n_conformers)]
     monkeypatch.setattr(api, "Engine", DefaultEngine)
     result = api.screen(query, fx.corpus, config=config)

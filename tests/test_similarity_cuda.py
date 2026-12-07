@@ -16,6 +16,7 @@ from contextlib import closing
 import numpy as np
 import pytest
 
+from roshambo3.scores import N_SCORE_COLUMNS
 from roshambo3 import similarity as S
 from roshambo3.backend.spec import ColorPlacement, PoseSearch
 from roshambo3.engine import (DenseScores, Engine, R3gSource, ScreenConfig,
@@ -103,7 +104,7 @@ class TestShapeOnly:
         base = live_cuda.score_pairs(**data, pose_search=search, start_mode=1)
         got = live_cuda.score_pairs(**data, pose_search=search, start_mode=1,
                                     similarity="tversky", tversky_weight=x)
-        moved = [c for c in range(2, 20)
+        moved = [c for c in range(2, N_SCORE_COLUMNS)
                  if not np.array_equal(_bits(base[:, c]), _bits(got[:, c]))]
         assert moved == [], f"X={x} moved columns {moved}"
 
@@ -370,6 +371,6 @@ def test_mode_2_columns_3_to_19_do_not_depend_on_the_similarity(
     base = live_cuda.score_pairs(**data, **kw)
     got = live_cuda.score_pairs(**data, **kw, similarity="tversky",
                                 tversky_weight=x)
-    moved = [c for c in range(3, 20)
+    moved = [c for c in range(3, N_SCORE_COLUMNS)
              if not np.array_equal(_bits(base[:, c]), _bits(got[:, c]))]
     assert moved == [], f"X={x} moved columns {moved}"

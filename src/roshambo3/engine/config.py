@@ -18,6 +18,7 @@ import os
 from dataclasses import dataclass, field
 from typing import Mapping, Optional
 
+from ..penalty import PenaltySpec
 from ..backend.spec import (ColorLoop, ColorMode, ColorPlacement, CoordResidency, PoseSearch,
                             STAGED_ELEMENT_BYTES, STAGED_PLANES, UpdateLanes,
                             UpdateRule, analytic_block_shared_bytes, carveout_for)
@@ -471,6 +472,13 @@ class ScreenConfig:
     reports ``C/B``, and ``X=0.5`` is Dice. One value per run, not per query.
     Refused unless the similarity is Tversky, so a weight cannot be set and
     silently ignored."""
+
+    penalty: Optional[PenaltySpec] = None
+    """A repulsive penalty field on the shape channel (``doc/PENALTY_FIELD.md``):
+    the shape overlap becomes ``V_AB - mu * E`` and every shape quantity follows.
+    None, or a spec with ``mu = 0``, is the baseline exactly. Supported by field
+    search on the CPU worker route, on CUDA, and on Metal (unverified on Apple
+    hardware); every other route refuses it by name."""
 
     steps: int = 25
     lr_t: Optional[float] = None

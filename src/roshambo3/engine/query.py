@@ -34,6 +34,7 @@ import numpy as np
 
 from ..layout import BTILE, check_interaction_matrices
 from ..prep import prep_conformer
+from ..prep.conformer import conformer_frame
 from ..prep.conformer import stored_self_volume
 
 
@@ -118,6 +119,15 @@ class QuerySet:
     and filter calibration: ``prep.conformer.stored_self_volume`` of the snapped
     shape atoms in ``coords``. No backend reads it; each computes its own query
     self-overlap from ``coords``, so all of them describe one coordinate set."""
+    frames: Optional[np.ndarray] = None
+    """``[n_q, 4, 4]`` float64 homogeneous transforms from each query's INPUT frame
+    (its conformer coordinates as the caller supplied them, for example the frame
+    a receptor is in) to its prepared frame: ``x_prepared = R x + t`` with
+    ``frames[q] = [[R, t], [0, 1]]``. Set by :func:`from_rdkit` and ``load_queries``,
+    which centre and principal-axis-align every query; ``None`` for a set built
+    from coordinates that were already prepared. A penalty field needs it to
+    place a receptor in each query's frame (``penalty.PenaltySpec.for_receptor``).
+    Not read by any scoring backend."""
 
     def __post_init__(self):
         # Every construction goes through here, so a QuerySet built by hand
@@ -127,6 +137,24 @@ class QuerySet:
         # ``vaa`` describing other coordinates. Arrays mutated after
         # construction are not re-checked.
         check_on_wire_grid(self.coords)
+        if self.frames is not None:
+            frames = np.asarray(self.frames, dtype=np.float64)
+            if frames.shape != (int(self.coords.shape[0]), 4, 4) or not np.isfinite(frames).all():
+                raise ValueError(
+                    f"frames must be finite [{int(self.coords.shape[0])}, 4, 4], "
+                    f"got {frames.shape}")
+            self.frames = frames
+
+    def frame(self, query: int) -> tuple[np.ndarray, np.ndarray]:
+        """``(rotation, translation)`` taking query ``query``'s input-frame
+        coordinates to its prepared frame: ``x_prepared = x @ R.T + t``."""
+        if self.frames is None:
+            raise ValueError(
+                "this QuerySet has no input-frame transform: it was built from "
+                "coordinates that were already prepared. Build it with "
+                "load_queries / from_rdkit, or pass frames= to from_arrays.")
+        m = self.frames[int(query)]
+        return m[:3, :3].copy(), m[:3, 3].copy()
 
     @property
     def n_conformers(self) -> int:
@@ -139,7 +167,8 @@ class QuerySet:
 
 def from_arrays(coords: Sequence[np.ndarray], names: Sequence[str],
                 *, color_generator=None, backend=None,
-                color: Optional[Sequence[tuple[np.ndarray, np.ndarray]]] = None
+                color: Optional[Sequence[tuple[np.ndarray, np.ndarray]]] = None,
+                frames: Optional[Sequence[tuple[np.ndarray, np.ndarray]]] = None
                 ) -> QuerySet:
     """Build a :class:`QuerySet` from already-prepared coordinate blocks.
 
@@ -269,9 +298,18 @@ def from_arrays(coords: Sequence[np.ndarray], names: Sequence[str],
     # stored-frame library sidecars use, not the norm/dot-product
     # identity of the historical prepared-frame `self_volume`.
     vaa = np.array([stored_self_volume(b) for b in blocks], np.float32)
+    stacked = None
+    if frames is not None:
+        frames = list(frames)
+        if len(frames) != len(blocks):
+            raise ValueError(f"{len(frames)} frames for {len(blocks)} queries")
+        stacked = np.tile(np.eye(4), (len(blocks), 1, 1))
+        for i, (rotation, translation) in enumerate(frames):
+            stacked[i, :3, :3] = np.asarray(rotation, dtype=np.float64).reshape(3, 3)
+            stacked[i, :3, 3] = np.asarray(translation, dtype=np.float64).reshape(3)
     return QuerySet(coords=out, types=types, n_real=n_real,
                     names=names, interaction_r=rmat, interaction_p=pmat,
-                    vaa=vaa)
+                    vaa=vaa, frames=stacked)
 
 
 def from_rdkit(mols, *, color_generator=None, names=None, backend=None) -> QuerySet:
@@ -286,11 +324,14 @@ def from_rdkit(mols, *, color_generator=None, names=None, backend=None) -> Query
 
     from ..prep.conformer import strip_hydrogens
 
-    coords, out_names, color = [], [], []
+    coords, out_names, color, frames = [], [], [], []
     for i, m in enumerate(mols):
         heavy = strip_hydrogens(m)
         raw = np.asarray(heavy.GetConformer().GetPositions(), dtype=np.float64)
         prepared = prep_conformer(raw)
+        # The transform prep_conformer just applied, kept so the caller can carry
+        # other things (a receptor) into this query's frame.
+        frames.append(conformer_frame(raw))
         # float64 on purpose: from_arrays snaps it to the wire grid from the
         # precision the corpus builder rounds from, so a query prepared from
         # the same conformer is bit-identical to its library record.
@@ -308,4 +349,4 @@ def from_rdkit(mols, *, color_generator=None, names=None, backend=None) -> Query
             color.append((np.zeros((0, 3), np.float32), np.zeros(0, np.int32)))
 
     return from_arrays(coords, out_names, color_generator=color_generator,
-                       color=color, backend=backend)
+                       color=color, backend=backend, frames=frames)

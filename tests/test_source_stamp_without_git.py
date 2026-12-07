@@ -46,6 +46,11 @@ def extract(tmp_path) -> pathlib.Path:
     shutil.copy2(REPO / SCRIPT, root / SCRIPT)
     for subtree in SUBTREES.values():
         shutil.copytree(REPO / subtree, root / subtree)
+    # The score row layout header beside the subtrees: every backend includes it
+    # (`../score_layout.h`) and each subtree's content hash folds it in, so a
+    # tarball that lacked it could not be compiled, let alone stamped alike.
+    header = "src/roshambo3/backend/score_layout.h"
+    shutil.copy2(REPO / header, root / header)
     return root
 
 

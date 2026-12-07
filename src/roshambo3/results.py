@@ -39,9 +39,9 @@ class QueryHits:
     gids: np.ndarray
     """Global conformer ids."""
     scores: np.ndarray
-    """``[n, 20]`` float32; see :mod:`roshambo3.scores` for the columns."""
+    """``[n, N_SCORE_COLUMNS]`` float32; see :mod:`roshambo3.scores` for the columns."""
     rank_col: int = 0
-    """Which of the 20 score columns the rows were ranked on.
+    """Which of the score columns the rows were ranked on.
 
     It cannot be recovered from the arrays -- every row carries all the columns,
     so a list ranked on column 7 looks exactly like one ranked on column 0 --

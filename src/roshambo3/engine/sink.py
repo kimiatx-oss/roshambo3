@@ -1,7 +1,7 @@
 """What happens to scores.
 
 ``Sink`` is the engine's second extension point, and the boundary is narrow: a
-device pointer to the ``[n_rows, 20]`` score block the kernel just wrote, plus
+device pointer to the ``[n_rows, N_SCORE_COLUMNS]`` score block the kernel just wrote, plus
 the maps from output row to (query, library) and the block's ``gid_base``. That is
 the same contract ``topk_add_block`` already takes, which is why adding a sink is
 cheap.
@@ -137,7 +137,7 @@ class TopK:
         return self._state.thresholds()
 
     def finalize(self) -> list[tuple[np.ndarray, np.ndarray]]:
-        """``[(scores[n, 20], gids[n])]`` per query, in canonical order."""
+        """``[(scores[n, N_SCORE_COLUMNS], gids[n])]`` per query, in canonical order."""
         if self._state is None:
             return []
         return list(self._state.result(self._device_id))
@@ -524,7 +524,7 @@ class MoleculeTopK:
         return self._state.thresholds()
 
     def finalize(self) -> list[tuple[np.ndarray, np.ndarray]]:
-        """``[(scores[n, 20], winning_gids[n])]`` per query, canonical order.
+        """``[(scores[n, N_SCORE_COLUMNS], winning_gids[n])]`` per query, canonical order.
 
         Raises if the screen ended in the middle of a molecule: that molecule is
         absent from this answer and the partition that continues it would emit
@@ -558,7 +558,7 @@ class MoleculeTopK:
 class DenseResult:
     """The full score matrix, with the mapping to conformers made explicit.
 
-    ``scores`` is ``[n_queries, n_conformers, 20]`` and ``gids`` is
+    ``scores`` is ``[n_queries, n_conformers, N_SCORE_COLUMNS]`` and ``gids`` is
     ``[n_conformers]``, so ``scores[q, i]`` is the score of query ``q`` against
     the conformer whose global id is ``gids[i]``. Both are needed: a screen may
     cover a subset of a corpus, in which case ``gids`` is not ``arange``.
@@ -579,8 +579,8 @@ class DenseScores:
     that the matrix itself is the deliverable.
 
     It necessarily re-introduces the device-to-host copy the top-K exists to
-    avoid, so it carries a size guard. A score row is 80 B, so a 1e6-conformer
-    corpus against 8 queries is 6.4 GB -- which is why the limit is a limit and
+    avoid, so it carries a size guard. A score row is 84 B, so a 1e6-conformer
+    corpus against 8 queries is 0.67 GB -- which is why the limit is a limit and
     not a warning. Raise ``max_bytes`` deliberately, having decided the copy is
     what you want.
 
@@ -588,7 +588,7 @@ class DenseScores:
     launch writes rows query-major within its own block, so naively
     concatenating blocks gives block-major-then-query-major, which is neither
     corpus order nor query order. :class:`DenseResult` therefore reassembles
-    into an explicit ``[n_queries, n_conformers, 20]`` rather than handing back
+    into an explicit ``[n_queries, n_conformers, N_SCORE_COLUMNS]`` rather than handing back
     a flat array whose ordering has to be reasoned about.
     """
 

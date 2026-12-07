@@ -22,6 +22,7 @@ from tests.codec_fixtures import (
     make_codec_fixture,
     ENCODING,
 )
+from roshambo3.scores import N_SCORE_COLUMNS
 
 
 def _extension():
@@ -101,7 +102,7 @@ def _compact_reference(source, queries, config, color_grain=0, *,
         [spacing_by_group[int(group_id)] for group_id in group_ids],
         dtype=np.float64)
     n_queries = int(queries.coords.shape[0])
-    scores = np.empty((n_queries, n_rows, 20), dtype=np.float32)
+    scores = np.empty((n_queries, n_rows, N_SCORE_COLUMNS), dtype=np.float32)
     for spacing in np.unique(row_spacings):
         rows = np.flatnonzero(row_spacings == spacing)
         pairs_q = np.repeat(np.arange(n_queries, dtype=np.int32), rows.size)
@@ -139,7 +140,7 @@ def _compact_reference(source, queries, config, color_grain=0, *,
             prepared_shape_evaluators=evaluators,
             pose_contract="shared_fp32_reduced_v1",
             prepared_shared_pose_queries=shared, **(scoring_options or {}))).reshape(
-                n_queries, rows.size, 20)
+                n_queries, rows.size, N_SCORE_COLUMNS)
     if n_queries == 1:
         scores = scores[0]
     return np.asarray(scores), global_ids, molecule_ids

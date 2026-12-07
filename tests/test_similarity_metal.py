@@ -24,6 +24,7 @@ import re
 import numpy as np
 import pytest
 
+from roshambo3.scores import N_SCORE_COLUMNS
 from roshambo3 import similarity as S
 from roshambo3.backend import metal
 from roshambo3.backend.spec import ColorPlacement
@@ -108,6 +109,26 @@ def test_no_ratio_in_the_shader_bypasses_the_similarity_helpers():
     assert calls("r3_sim_weight") >= 2    # shape and color descent weights
 
 
+def test_the_penalty_post_pass_carries_the_whole_params_struct():
+    """`PenaltyPostParams` is `Params` followed by `mu`. The host builds it from
+    the params words, so it must take ALL of them: a fixed-length slice reads
+    `mu` from inside `Params` as soon as `Params` grows (it did, when the
+    similarity coefficients were appended)."""
+    import re as _re
+    shader = (metal._SOURCE.parent / "penalty.metal").read_text()
+    body = _re.search(r"struct PenaltyPostParams\s*\{(.*?)\};", shader, _re.S).group(1)
+    assert _re.findall(r"\b(Params|float)\s+(\w+);", body) == [("Params", "p"), ("float", "mu")]
+    source = _re.sub(r"\s+", " ", open(metal.__file__).read())
+    assert "np.concatenate((params, mu.reshape(1)" in source
+    assert "params[:2" not in source
+
+
+def test_the_penalized_ratio_goes_through_the_similarity_helper():
+    shader = (metal._SOURCE.parent / "penalty.metal").read_text()
+    assert "tanimoto(" not in shader
+    assert "r3_sim_ratio(" in shader
+
+
 def _config(**kw):
     from roshambo3.engine.config import ScreenConfig
     return ScreenConfig(**kw)
@@ -185,7 +206,7 @@ def test_shape_only_tversky_leaves_the_search_alone(ctx, x):
     base = metal.score_pairs(**a, context=ctx)
     got = metal.score_pairs(**a, context=ctx, similarity="tversky",
                             tversky_weight=x)
-    moved = [c for c in range(2, 20)
+    moved = [c for c in range(2, N_SCORE_COLUMNS)
              if not np.array_equal(_bits(base[:, c]), _bits(got[:, c]))]
     assert moved == [], f"X={x} moved columns {moved}"
     c = S.coefficients("tversky", x)

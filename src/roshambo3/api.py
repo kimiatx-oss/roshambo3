@@ -352,12 +352,12 @@ def score_matrix(queries: Union[PathLike, QuerySet, Sequence],
                  max_bytes: int = 4 << 30,
                  color_generator=None, backend=None,
                  trust_definitions: Sequence[str] = ()):
-    """Every pair's full score row: ``[n_queries, n_conformers, 20]``.
+    """Every pair's full score row: ``[n_queries, n_conformers, N_SCORE_COLUMNS]``.
 
     The all-pairs mode. It copies the whole dense block back, which is exactly
     what the device top-K exists to avoid, so it is size-guarded and is for a
     corpus small enough that the matrix itself is the deliverable -- not for a
-    screen. A row is 80 B, so 8 queries against 1e6 conformers is 6.4 GB.
+    screen. A row is 84 B, so 8 queries against 1e6 conformers is 0.67 GB.
 
     ``trust_definitions``: as in :func:`screen`.
     """

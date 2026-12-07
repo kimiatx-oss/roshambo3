@@ -5,6 +5,7 @@ import pytest
 
 from roshambo3.backend import cpu
 from roshambo3.reference.color import MODE_SHAPE_POSE_COLOR_RESCORE
+from roshambo3.scores import N_SCORE_COLUMNS
 
 
 pytestmark = pytest.mark.skipif(not cpu.available(), reason="CPU extension absent")
@@ -96,7 +97,7 @@ def test_unsupported_grains_fail_at_public_and_native_boundaries():
             kwargs["query_n_atoms"], kwargs["library_coords"],
             kwargs["library_counts"], kwargs["pair_query_row"],
             kwargs["pair_library_row"], kwargs["interaction_r"],
-            kwargs["interaction_p"], np.zeros((1, 20), dtype=np.float32),
+            kwargs["interaction_p"], np.zeros((1, N_SCORE_COLUMNS), dtype=np.float32),
             np.float32(0.5), False, False, False, 17)
 
     with pytest.raises(ValueError, match="supports color grain 0 only"):

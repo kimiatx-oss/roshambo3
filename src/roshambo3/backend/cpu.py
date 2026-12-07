@@ -64,7 +64,7 @@ def _thread_count(value) -> int:
 class CPUWorkerLocalTopKConfig:
     """Exact opt-in worker-local mode-3 top-K result configuration.
 
-    The selected score column ranks candidates; complete 20-column score/pose
+    The selected score column ranks candidates; complete score/pose
     rows and global IDs are returned per query. ``state_budget_bytes`` is a
     conservative planning estimate, not a strict allocator cap.
     """
@@ -90,7 +90,7 @@ class CPUWorkerLocalTopKConfig:
                 raise ValueError(f"{name} must be an integer >= {minimum}")
             object.__setattr__(self, name, int(integer))
         if self.rank_column >= N_SCORE_COLUMNS:
-            raise ValueError("rank_column must be in [0, 19]")
+            raise ValueError(f"rank_column must be in [0, {N_SCORE_COLUMNS - 1}]")
         if self.level not in ("conformer", "molecule"):
             raise ValueError("level must be 'conformer' or 'molecule'")
 
@@ -993,7 +993,8 @@ def prepare_combo_shape_evaluators(
         field_spacing_angstrom: Optional[float] = None,
         field_padding_angstrom: float = 8.0,
         field_storage: str = "fp32",
-        field_interpolation: str = "fp32"):
+        field_interpolation: str = "fp32",
+        penalty=None):
     """Build reusable query-scoped shape evaluators and query field grids.
 
     The handle owns reduced-coordinate snapshots and any query-prepared fields.
@@ -1008,6 +1009,13 @@ def prepare_combo_shape_evaluators(
     native half arithmetic or the conservative finite-difference bound fails.
     Pipelined/library-atom width-eight handles also serve the legacy field
     shape route through ``score_pairs(prepared_query_fields=handle)``.
+
+    ``penalty`` is a :class:`roshambo3.penalty.PenaltySpec` (or None). Its
+    lattice, rendered here at this spacing for each query, is merged into the
+    query field, so the handle searches and reports the penalized shape channel
+    (``doc/PENALTY_FIELD.md``). It needs a field shape backend; the analytic
+    backends have no lattice to merge into and refuse it. ``mu = 0`` is the
+    baseline and builds the ordinary handle.
     """
     from ..numerics import assert_arithmetic_pinned
 
@@ -1022,6 +1030,14 @@ def prepare_combo_shape_evaluators(
     prepare = extension().prepare_combo_shape_evaluators
     args = (qc, qn, backend, grain, int(shape_width),
             spacing, float(field_padding_angstrom))
+    rows = (None if penalty is None
+            else penalty.native_rows(qc, qn, spacing))
+    if rows is not None:
+        if backend in (0, 1):  # ScalarAnalytic, AnalyticSimd
+            raise ValueError(
+                "a penalty field requires a field shape backend; the "
+                "analytic shape backends have no lattice to merge it into")
+        return prepare(*args, storage, interpolation, rows)
     # Keep the new FP32-default Python wrapper compatible with a frozen
     # mainline DSO that predates the optional storage argument. FP16 itself is
     # accepted only by a DSO whose binding implements the storage selector.
@@ -1039,7 +1055,8 @@ def prepare_combo_shared_pose_queries(
         field_padding_angstrom: float = 8.0,
         shape_evaluators: Optional[object] = None,
         field_storage: str = "fp32",
-        field_interpolation: str = "fp32"):
+        field_interpolation: str = "fp32",
+        penalty=None):
     """Own reduced-frame query colors and the matching shape handle.
 
     The returned object is immutable and reusable across calls/threads. It
@@ -1071,7 +1088,7 @@ def prepare_combo_shared_pose_queries(
             shape_width=shape_width, field_spacing_angstrom=spacing,
             field_padding_angstrom=field_padding_angstrom,
             field_storage=field_storage,
-            field_interpolation=field_interpolation)
+            field_interpolation=field_interpolation, penalty=penalty)
     return extension().prepare_combo_shared_pose_queries(
         qc, qt, qn, r, p, shape_evaluators)
 
@@ -1198,7 +1215,7 @@ def score_pairs(
         tversky_weight: Optional[float] = None,
         **inert,
 ) -> Union[np.ndarray, list]:
-    """Score ``[n_pairs, 20]`` on the CPU.
+    """Score ``[n_pairs, N_SCORE_COLUMNS]`` on the CPU.
 
     ``library_self_timing`` is a caller-owned diagnostic dict for mode 3.
     It receives coarse shape/color library fallback elapsed spans and counts
@@ -1267,7 +1284,7 @@ def score_pairs(
     Pass a context-managed ``CPUComboExecutor`` with a matching worker count to
     reuse persistent native workers across synchronous calls. Calls using one
     executor serialize. ``row_sink`` is a native-only observer called once per
-    completed 20-column dense result row; its score pointer is borrowed only
+    completed dense result row; its score pointer is borrowed only
     for the callback, and workers never invoke Python callbacks.
     ``row_sink_only=True`` is the opt-in block path: it requires a native sink,
     suppresses pair-dense output allocation, and returns ``None`` after all

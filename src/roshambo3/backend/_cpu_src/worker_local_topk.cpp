@@ -37,7 +37,7 @@ namespace cpu {
 
 namespace {
 
-// One retained row. The 20 score and pose columns travel together, so a
+// One retained row. The score and pose columns travel together, so a
 // winner's pose cannot be separated from its score. `library_row` is kept
 // only to detect a global conformer id naming two different library rows.
 struct Candidate {
@@ -61,7 +61,7 @@ bool better(const Candidate& lhs, const Candidate& rhs,
 }
 
 // Bitwise, not float, equality: a repeated (query, conformer) row is accepted
-// as idempotent only when every one of its 20 columns has the same bits.
+// as idempotent only when every one of its columns has the same bits.
 bool same_score_row(const Candidate& lhs, const Candidate& rhs) noexcept {
     return std::memcmp(lhs.scores.data(), rhs.scores.data(),
                        kWorkerTopKScoreColumns * sizeof(float)) == 0;
@@ -118,7 +118,9 @@ WorkerLocalTopKMemoryEstimate estimate_worker_local_topk_memory(
             "worker-local top-K needs at least one worker");
     }
     if (rank_column >= kWorkerTopKScoreColumns) {
-        throw std::invalid_argument("top-K rank column must be in [0, 19]");
+        throw std::invalid_argument(
+            "top-K rank column must be in [0, " +
+            std::to_string(kWorkerTopKScoreColumns - 1) + "]");
     }
     if (level != WorkerTopKLevel::Conformer &&
         level != WorkerTopKLevel::Molecule) {
@@ -366,7 +368,7 @@ private:
 
     // A repeat of a held identity is legal only if it is the same library row
     // (a conformer id is unique to one row) and, for the same conformer, its
-    // 20 columns match bit for bit. Anything else is a caller or scorer bug
+    // all columns match bit for bit. Anything else is a caller or scorer bug
     // and throws rather than silently picking one.
     void validate_duplicate(const Candidate& candidate,
                             const Candidate& current) const {
@@ -484,7 +486,9 @@ WorkerLocalTopK::WorkerLocalTopK(
             "worker-local top-K needs at least one worker");
     }
     if (rank_column_ >= kWorkerTopKScoreColumns) {
-        throw std::invalid_argument("top-K rank column must be in [0, 19]");
+        throw std::invalid_argument(
+            "top-K rank column must be in [0, " +
+            std::to_string(kWorkerTopKScoreColumns - 1) + "]");
     }
     if (!direct_ids_ && library_row_count_ != 0 && conformer_ids_ == nullptr) {
         throw std::invalid_argument(
@@ -552,7 +556,7 @@ void WorkerLocalTopK::on_row(std::size_t worker_id, std::size_t output_row,
     }
     if (n_score_columns != kWorkerTopKScoreColumns) {
         throw std::invalid_argument(
-            "worker-local top-K requires all 20 score columns");
+            "worker-local top-K requires every score column");
     }
     if (k_ == 0 || local_capacity_ == 0) return;
 
@@ -602,7 +606,7 @@ void WorkerLocalTopK::on_row_ids(std::size_t worker_id, std::size_t query_row,
     }
     if (n_score_columns != kWorkerTopKScoreColumns) {
         throw std::invalid_argument(
-            "worker-local top-K requires all 20 score columns");
+            "worker-local top-K requires every score column");
     }
     if (conformer_id < 0) {
         throw std::invalid_argument(

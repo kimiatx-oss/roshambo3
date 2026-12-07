@@ -10,6 +10,8 @@ namespace r3 {
 namespace cpu {
 
 struct FieldNaive32;
+struct PenaltyTerm;
+struct ShapePenaltyInput;
 
 struct ShapeFieldPreparationMetadata {
     int query_atoms = 0;
@@ -41,6 +43,21 @@ const FieldNaive32& shape_field_grid(const PreparedShapeEvaluator& evaluator);
 // the arithmetic in one translation unit prevents inlining/FMA differences.
 void build_shape_field_grid(const float* query_reduced, int query_atoms,
                             float spacing, float padding, FieldNaive32& field);
+
+// The merged builder: the query field with a penalty lattice subtracted node by
+// node (doc/PENALTY_FIELD.md), plus the penalty alone as a PenaltyTerm for the
+// final exact rescore. The penalty lattice is the master grid: the merged
+// lattice has its node positions, extended by whole cells to cover the
+// query's own padded box, so the query field is evaluated at exactly the
+// nodes the penalty is defined on. Throws std::invalid_argument for a lattice
+// that is invalid, whose spacing is not `spacing`, or whose merged geometry is
+// not representable.
+void build_penalized_shape_field_grid(const float* query_reduced,
+                                      int query_atoms, float spacing,
+                                      float padding,
+                                      const ShapePenaltyInput& penalty,
+                                      FieldNaive32& merged,
+                                      PenaltyTerm& term);
 
 }  // namespace cpu
 }  // namespace r3

@@ -1,6 +1,7 @@
 """The score row, given a name.
 
-A result row is 20 float32 columns. In ROSHAMBO2 that ``20`` was an untyped
+A result row is ``N_SCORE_COLUMNS`` float32 columns (21; twenty before the
+penalty field added one). In ROSHAMBO2 that width was an untyped
 integer that leaked everywhere -- a ``V.shape(1) == 20`` assertion in C++, a
 ``dv=20`` default on the top-K constructor, pandas conversion by integer index
 (``scores[:, 3]``), and a "pass a one-row dummy to satisfy the assertion" hack
@@ -24,8 +25,9 @@ from __future__ import annotations
 
 import numpy as np
 
-#: Columns in a score row.
-N_SCORE_COLUMNS = 20
+#: Columns in a score row. The native definition is backend/score_layout.h;
+#: tests/test_score_layout.py fails if the two disagree.
+N_SCORE_COLUMNS = 21
 
 # Scalars.
 TANIMOTO_COMBINATION = 0
@@ -43,6 +45,17 @@ POSE_QUAT = slice(9, 13)
 POSE_TRANSLATION = slice(13, 16)
 START_QUAT = slice(16, 20)
 
+#: The volume a penalty field subtracted from the shape overlap (mu * E, cubic
+#: Angstrom). Exactly 0.0 without a penalty. ``overlap_volume`` and
+#: ``tanimoto_shape`` already include the subtraction, so the unpenalized
+#: overlap is ``overlap_volume + penalty_overlap``. (doc/PENALTY_FIELD.md)
+PENALTY_OVERLAP = 20
+
+#: Every column that exists without a penalty field: the layout before
+#: ``PENALTY_OVERLAP`` was added. A fixture pinned before that column existed
+#: is compared on these columns, with ``PENALTY_OVERLAP`` checked to be zero.
+BASELINE_COLUMNS = slice(0, PENALTY_OVERLAP)
+
 #: Structured view of one row, for reading a result without integer indices.
 SCORE_DTYPE = np.dtype([
     ("tanimoto_combination", "<f4"),
@@ -57,6 +70,7 @@ SCORE_DTYPE = np.dtype([
     ("pose_quat", "<f4", (4,)),
     ("pose_translation", "<f4", (3,)),
     ("start_quat", "<f4", (4,)),
+    ("penalty_overlap", "<f4"),
 ])
 assert SCORE_DTYPE.itemsize == N_SCORE_COLUMNS * 4
 
@@ -71,7 +85,27 @@ COLUMN_INDEX = {
     "self_overlap_library": SELF_OVERLAP_LIBRARY,
     "self_color_query": SELF_COLOR_QUERY,
     "self_color_library": SELF_COLOR_LIBRARY,
+    "penalty_overlap": PENALTY_OVERLAP,
 }
+
+
+def widen_baseline(rows: np.ndarray) -> np.ndarray:
+    """Pad a block pinned at the baseline layout with the zero penalty column.
+
+    A fixture committed before ``PENALTY_OVERLAP`` existed has
+    ``BASELINE_COLUMNS`` columns; a run with no penalty reproduces them and
+    writes exactly 0.0 in the new one. Comparing a fixture means comparing
+    ``got[:, BASELINE_COLUMNS]`` and checking ``got[:, PENALTY_OVERLAP] == 0``;
+    this builds the full-width block for code that wants one (a result
+    invariant check, say).
+    """
+    rows = np.asarray(rows)
+    if rows.ndim != 2 or rows.shape[1] != PENALTY_OVERLAP:
+        raise ValueError(f"expected [n, {PENALTY_OVERLAP}] baseline rows, "
+                         f"got {rows.shape}")
+    out = np.zeros((rows.shape[0], N_SCORE_COLUMNS), rows.dtype)
+    out[:, BASELINE_COLUMNS] = rows
+    return out
 
 
 #: How far a row's overlap may exceed the mean of its two self-overlaps before
@@ -200,7 +234,7 @@ def check_self_overlap_bound(scores: np.ndarray, conformer_ids=None,
 
 
 def as_records(scores: np.ndarray) -> np.ndarray:
-    """View an ``[n, 20]`` float32 block as an ``[n]`` array of named records.
+    """View an ``[n, N_SCORE_COLUMNS]`` float32 block as an ``[n]`` array of named records.
 
     A view, not a copy: the underlying buffer must be C-contiguous float32.
     """

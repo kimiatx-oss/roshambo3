@@ -3,12 +3,13 @@
 import numpy as np
 
 from bench.metal import ranking
+from roshambo3.scores import N_SCORE_COLUMNS
 
 
 def test_molecule_ranking_preserves_large_ids_and_score_ties():
     mol_ids = np.array([2**60 + 7, 2**60 + 8, 2**60 + 7, 2**60 + 9], np.int64)
     conf_indices = np.array([9, 2, 4, 1], np.int64)
-    scores = np.zeros((4, 20), np.float32)
+    scores = np.zeros((4, N_SCORE_COLUMNS), np.float32)
     scores[:, 0] = [0.9, 0.9, 0.95, 0.9]
     molecules, winners = ranking(scores, mol_ids, conf_indices, k=3)
     np.testing.assert_array_equal(molecules, [2**60 + 7, 2**60 + 8, 2**60 + 9])

@@ -57,6 +57,11 @@ V_color = (pi/2)^1.5 * sum_{i,j : r[ta_i, tb_j] != 0}
   and the per-pair residual `p^2 r^-1.5` kept inside the accumulated term.
   The frame is an implementation choice; this section is the meaning.
 
+**Negative interactions are not color.** Pair height enters squared, type 0 never
+interacts with a color feature, and a signed matrix would make the self-overlap
+form indefinite, so a repulsive term cannot be expressed here. It is a separate
+term on the shape channel: see [PENALTY_FIELD.md](PENALTY_FIELD.md).
+
 **Canonical versus general matrix.** The canonical matrix — width 1 and
 height 1 on the feature diagonal, height 0 off it — is the one every
 `PharmacophoreGenerator` default emits and the only configuration in which

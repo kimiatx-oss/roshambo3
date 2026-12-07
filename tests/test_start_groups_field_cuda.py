@@ -22,6 +22,7 @@ import pytest
 
 from roshambo3.backend import cuda as backend
 from roshambo3.backend.cuda import CoordResidency, PoseSearch, UpdateRule
+from roshambo3.scores import N_SCORE_COLUMNS
 
 pytestmark = pytest.mark.skipif(not backend.available(),
                                 reason="no CUDA extension in this build")
@@ -102,7 +103,7 @@ class TestEveryLibraryRowIsScoredExactlyOnce:
     def test_no_row_is_left_unwritten(self, S):
         fx = _fixture(self.N_LIBRARY)
         n_pairs = fx["pair_query_row"].size
-        out = np.full((n_pairs, 20), np.nan, np.float32)
+        out = np.full((n_pairs, N_SCORE_COLUMNS), np.nan, np.float32)
         _run(fx, out=out, start_groups_per_row=S)
         missing = np.flatnonzero(np.isnan(out[:, 0]))
         assert missing.size == 0, (
@@ -134,7 +135,7 @@ class TestEveryLibraryRowIsScoredExactlyOnce:
         S = 1
         fx = _fixture(n_library)
         n_pairs = fx["pair_query_row"].size
-        out = np.full((n_pairs, 20), np.nan, np.float32)
+        out = np.full((n_pairs, N_SCORE_COLUMNS), np.nan, np.float32)
         _run(fx, out=out, start_groups_per_row=S)
         assert not np.isnan(out[:, 0]).any(), (
             f"S={S}, n_library={n_library}: unwritten rows at the tail.")

@@ -148,6 +148,13 @@ also supported. See [configuration](../src/roshambo3/engine/config.py),
 [CPU color fields](../src/roshambo3/backend/cpu.py), and
 [Metal policy](../src/roshambo3/backend/metal.py).
 
+**A penalty field is merged into the query shape field.** A repulsive lattice
+(`PENALTY_FIELD.md`) is subtracted node by node from the query field, so the
+search samples one lattice and no sampler changes, and the reported shape
+overlap subtracts the penalty at the winning pose. It is supported on the CPU
+worker route and on the CUDA field search (and on Metal, unvalidated on
+hardware), and refused by name elsewhere.
+
 Color fields and approximate optimizer exponentials affect search only. Normal
 reported shape and color scores use accurate analytic pair sums at the selected
 pose. "Exact" here distinguishes analytic final scoring from search

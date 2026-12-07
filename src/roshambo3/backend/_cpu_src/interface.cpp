@@ -1018,6 +1018,35 @@ py::array_t<float> score_pairs(
         for (const auto& evaluator : prepared_fields->evaluators)
             fields.grids.push_back(&shape_field_grid(*evaluator));
     }
+    // A penalty field travels with the prepared handle that merged it into the
+    // query field (doc/PENALTY_FIELD.md). The search already samples the merged
+    // lattice; what is passed down is the unmerged term, for the exact rescore
+    // and for the penalty column. Null for every row without one.
+    std::vector<const PenaltyTerm*> penalties(size_t(qc.shape(0)), nullptr);
+    if (prepared_fields) {
+        for (size_t i = 0; i < prepared_fields->evaluators.size(); ++i)
+            penalties[i] = prepared_fields->evaluators[i]->penalty();
+        // Only the vector field arms (AVX2, and the pipelined NEON arm on
+        // aarch64) apply the penalty to the reported scores. Any other route
+        // would search the merged field and then report unpenalized columns
+        // with a zero penalty column, so it is refused instead.
+        bool any_penalty = false;
+        for (const PenaltyTerm* penalty : penalties) any_penalty |= penalty != nullptr;
+#if defined(__AVX2__) || defined(__aarch64__)
+        const bool penalty_route = field_width == 8 && field_h > 0.0f;
+#else
+        const bool penalty_route = false;
+#endif
+        // The field-estimate diagnostic uses a negative estimate as "not
+        // computed"; a penalized field estimate can legitimately be negative.
+        if (any_penalty && field_report_field_score)
+            throw std::invalid_argument(
+                "field_report_field_score is not available with a penalty field");
+        if (any_penalty && !penalty_route)
+            throw std::invalid_argument(
+                "a penalty field needs the vector field sampler (field_width=8 "
+                "with field_h > 0) and a build that has it (AVX2 or aarch64)");
+    }
     if (field_h > 0.0f && !prepared_fields) {
         // SERIAL, deliberately, and it is a measured Amdahl cap rather than an
         // oversight. At library 64 and h = 0.6 this build
@@ -1123,6 +1152,9 @@ py::array_t<float> score_pairs(
             // cols 16-19: the start-mode quaternion. Identity, as on the field
             // path, because the start rotation is folded into the reported pose.
             o(row, 16) = 1.0f;
+            // The volume the penalty subtracted from col 3 (mu * E), 0.0 when
+            // the row has none. Cols 1 and 3 above already carry the penalty.
+            o(row, R3_COL_PENALTY_OVERLAP) = SHAPE_PREFACTOR * res.penalty_s;
         };
 
         for (py::ssize_t r = lo; r < hi; ++r) {
@@ -1156,12 +1188,14 @@ py::array_t<float> score_pairs(
                     optimize_pairs_field_blocked<true>(
                         a8, bp, lanes, fields[size_t(qi)], s_aa[qi], sbb8,
                         start_mode, steps, lr_q, lr_t_scaled, cptr, rr,
-                        field_winner_only, field_report_field_score);
+                        field_winner_only, field_report_field_score,
+                        penalties[size_t(qi)]);
                 else
                     optimize_pairs_field_blocked<false>(
                         a8, bp, lanes, fields[size_t(qi)], s_aa[qi], sbb8,
                         start_mode, steps, lr_q, lr_t_scaled, cptr, rr,
-                        field_winner_only, field_report_field_score);
+                        field_winner_only, field_report_field_score,
+                        penalties[size_t(qi)]);
                 for (int j = 0; j < lanes; ++j)
                     emit(r + j, rr[j]);
                 if (cptr && lanes == 8) ++cptr->batched_blocks;
@@ -1203,7 +1237,8 @@ py::array_t<float> score_pairs(
                             if (counters)
                                 counters->field_samples += target.n_atoms;
                         },
-                        field_winner_only, field_report_field_score);
+                        field_winner_only, field_report_field_score,
+                        penalties[size_t(qi)]);
                 } else
 #endif
 #if defined(__AVX2__)
@@ -1281,16 +1316,19 @@ py::array_t<float> score_pairs(
 #define R3_BLK_S(EDGE, PIPE, STAGE, FLD)                                      \
     optimize_pair_field_blocked<EDGE, PIPE, STAGE, false, false>(             \
         a, b, (FLD)[size_t(qi)], s_aa[qi], s_bb[li], start_mode, steps, lr_q, \
-        lr_t_scaled, cptr, field_winner_only, field_report_field_score)
+        lr_t_scaled, cptr, field_winner_only, field_report_field_score,       \
+        penalties[size_t(qi)])
 #define R3_BLK_A(EDGE, PIPE, FLD)                                             \
     optimize_pair_field_blocked<EDGE, PIPE, 0, true, false>(                  \
         a, b, (FLD)[size_t(qi)], s_aa[qi], s_bb[li], start_mode, steps, lr_q, \
-        lr_t_scaled, cptr, field_winner_only, field_report_field_score)
+        lr_t_scaled, cptr, field_winner_only, field_report_field_score,       \
+        penalties[size_t(qi)])
 #define R3_BLK(EDGE, PIPE, FLD) R3_BLK_S(EDGE, PIPE, 0, FLD)
 #define R3_BLK_G(EDGE, PIPE, ALLIN, FLD)                                      \
     optimize_pair_field_blocked<EDGE, PIPE, 0, ALLIN, true>(                  \
         a, b, (FLD)[size_t(qi)], s_aa[qi], s_bb[li], start_mode, steps, lr_q, \
-        lr_t_scaled, cptr, field_winner_only, field_report_field_score)
+        lr_t_scaled, cptr, field_winner_only, field_report_field_score,       \
+        penalties[size_t(qi)])
                                 if (field_gridxf && field_fp16)
                                 // fp16 storage under the gridxf default. The branch
                                 // below reads `fields`, the fp32 array -- reaching it
