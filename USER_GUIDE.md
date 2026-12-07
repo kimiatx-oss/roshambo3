@@ -325,13 +325,13 @@ What differs from the Tanimoto:
   because those names are the row layout; on a Tversky run they hold Tversky
   values. Results ranked under different similarities cannot be merged, and
   `TopK.merge_sinks` refuses to.
-* **Re-reading a stored row.** Columns 3 to 8 do not depend on the similarity,
-  so a saved row can be re-scored under another `X` with
+* **Re-reading a stored row.** Under shape-only and `--mode rescore`, columns
+  3 to 8 do not depend on the similarity, so a saved row can be re-scored under another `X` with
   `C / (X * A + (1 - X) * B)` from columns 3, 5 and 6. A top-K list cannot be
   re-ranked that way, because it was cut under the original similarity.
 
-Metal implements the same similarities in its shader, and has had less
-validation than CPU and CUDA.
+Metal implements the same similarities in its shader. That implementation is
+new and experimental: it has not yet been run on Apple hardware.
 
 #### Placing a fragment with color
 
@@ -343,21 +343,23 @@ search objective, so a pharmacophore can choose.
 
 In a synthetic test (`tests/fragment_cases.py`: a ring with one feature against
 a two-ring molecule carrying that feature on one end, 2.5 A of required
-translation), combo recovered the pharmacophore-aligned placement for every
-library variant on CPU and CUDA, where shape-only recovered 9% to 66%
-depending on the arm, step count and start count. That
-recovery comes from color being in the gradient and does not depend on the
-similarity. What a Tversky changes is the score: the same recovered pose reads
-about 0.5 under the Tanimoto and about 1.0 under `X = 1`, which is what lets a
-screen retrieve a fragment at all.
+translation), combo recovered the pharmacophore-aligned placement for at least
+95% of 32 library variants on CPU and CUDA (every variant in exploratory runs),
+where shape-only recovered between 16% and 36% at the test's settings (9% to
+66% across the wider arm, step and start counts tried). That recovery comes
+from color being in the gradient; it is expected to hold for the Tanimoto too,
+and the test checks both. What a Tversky changes is the score: the same
+recovered pose reads about 0.5 under the Tanimoto and about 1.0 under `X = 1`,
+which is what lets a screen retrieve a fragment at all.
 
 This is a toy with one feature type, and it establishes the mechanism, not a
 hit rate. It also shows a limit. Recovery falls when the library must travel far
-to reach the right placement: measured at `X = 1`, 84% at 3.5 A of required
-translation, and roughly half from 4.5 A. Extra optimizer steps did not help
-until about 6.5 A, and recovery plateaued at about 56%. A fragment whose correct
-placement is more than about 4 A from where its library conformer starts should
-not be expected to be placed reliably.
+to reach the right placement. `bench/fragment_capture_range.py` reproduces the
+sweep (CPU, symmetric arm, `X = 1`, 32 variants): 100% at 2.5 A of required
+translation, 84% at 3.5 A, 41% to 53% at 4.5 to 5.5 A, and, at 6.5 A and
+beyond, 56% with 100 or more steps and far less with 25. Extra steps do not
+help below 6.5 A. Treat those numbers as the shape of the falloff in this toy,
+not as a distance rule for real molecules.
 
 ### Field and analytic search
 

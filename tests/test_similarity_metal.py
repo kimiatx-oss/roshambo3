@@ -241,9 +241,10 @@ def test_a_bad_similarity_is_refused_not_scored(ctx, kwargs):
     ("tanimoto", {}),
     ("tversky", dict(similarity="tversky", tversky_weight=1.0))])
 def test_mode_3_places_a_fragment_where_shape_cannot(ctx, arm, name, kw):
-    """The behavioral check of Metal's residual channel weight, which is the
-    thing that cannot be checked by reading: a wrong relative weight between the
-    channels still compiles, still runs, and steers mode 3 to the wrong place.
+    """A behavioral exercise of Metal's residual channel weight -- not a proof.
+    A wrong relative weight between the channels still compiles and runs and
+    can steer mode 3 to the wrong place, which this would notice if the error
+    were gross; a modest error could still recover the toy's pose.
 
     NEVER EXECUTED when committed -- see the module docstring. The input layout
     is copied from tests/test_metal.py::fixture (library tiled to 32 rows,

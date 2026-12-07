@@ -326,7 +326,7 @@ def test_cpu_and_cuda_do_not_disagree_more_under_a_tversky(live_cuda):
     ("tversky", dict(similarity="tversky", tversky_weight=1.0))])
 def test_mode_3_places_a_fragment_where_shape_cannot(live_cuda, arm, search,
                                                      name, kw):
-    """The behavioral check of CUDA's derived channel weight.
+    """A behavioral exercise of CUDA's derived channel weight -- not a proof.
 
     The CPU's descent direction was compared with the float64 oracle's central
     difference. CUDA's weight is a different object -- the RESIDUAL dT/dC times
@@ -337,6 +337,10 @@ def test_mode_3_places_a_fragment_where_shape_cannot(live_cuda, arm, search,
     the wrong placement. Recovery of a known pharmacophore alignment is what
     that error would damage, and it is judged by applying the reported pose to
     the library, independently of any score column. See fragment_cases.
+
+    Limit: this catches a grossly wrong weight, not a modestly wrong one; the
+    toy's pose is recoverable over a range of relative weights, and nothing here
+    measures that range. No direct check of the GPU weight exists.
     """
     from tests.fragment_cases import (CONVENTION_REL_TOL, build, feature_errors,
                                       recovered_fraction)

@@ -891,21 +891,23 @@ what pins that the implemented rule is the declared one.
 | CPU | anchor inputs (real) | 10 | 16,384 | **0** | 0 |
 | CPU | synthetic | 4 (shipped) | 524,288 | **0** | 0 |
 | CPU | synthetic | 10 | 524,288 | 69 (1.32e-4) | 1.79e-07 |
-| CUDA analytic | synthetic | 4 / 10 | 524,288 each | not measurable — see below | — |
+| CUDA analytic | synthetic | 4 (shipped) | 524,288 | **0** (two builds) | 0 |
+| CUDA analytic | synthetic | 10 | 524,288 | 27 (5.2e-5) (two builds) | 0 on every flipped row |
+| CUDA field | synthetic | 4 / 10 | 524,288 each | **0** (two builds) | 0 |
 
-**The CPU rows are faithful; there is no CUDA disagreement rate, and the
-absence of one is not evidence of zero.** The CPU figures compare the kernel's
-own per-start float32 Tanimotos (column 1 of `only_start` runs) against its own
-per-start overlaps, so both sides are what the kernel really computed. On CUDA
-the pre-4i criterion is no longer recoverable from any output: `start_objectives`
-now carries the raw overlap, and reconstructing `ts` from it yields an exactly
-monotone function of that overlap, whose argmax agrees with the overlap's by
-construction. The kernel's own `ts` was two float32 roundings on top of a
-cancelling subtraction and is far more tie-prone than any reconstruction.
-Measuring the CUDA rate honestly needs the kernel instrumented to emit its
-pre-4i per-start criterion, or two builds compared directly; neither was done,
-and a reconstruction-based "0" would be an artifact of the method rather than a
-property of the change.
+**How the CUDA rows were measured.** From one build the CUDA disagreement rate
+is not recoverable: `start_objectives` now carries the raw overlap, and
+reconstructing the old Tanimoto from it yields an exactly monotone function
+whose argmax agrees with the overlap's by construction, so a single-build "0"
+would be an artifact of the method. The CUDA rows therefore come from two
+builds run on identical inputs: the parent (`main`) and this change. The
+winning start index and every output column were compared row by row, on a
+synthetic panel (the `bench` seeded-panel recipe, seed 270). At the shipped
+start mode no winner moved on either pose search. At 10 starts the analytic
+path moved 27 winners in 524,288 (5.2e-5); on every one of those rows the
+reported shape Tanimoto is bit-identical, i.e. the two starts were tied in
+float32 and the change picked the other. The CPU rows compare the kernel's own
+per-start Tanimotos against its own per-start overlaps, which needs one build.
 
 What IS pinned on CUDA, on 524,288 pairs at both 4 and 10 starts: the kernel's
 recorded `winning_starts` equals the argmax of the criterion it reports, so the
@@ -965,6 +967,57 @@ grading rather than an assumption behind it. At the shipped start mode no
 movement was observed at all. Bit identity across CPU architectures is not
 promised.
 
+
+## 4j. CUDA field, color rescored at the pose: columns 0-4 move by float32 noise
+
+**Found late, while comparing a build of this change against a build of its
+parent for the similarity work; unexplained; declared rather than fixed.**
+
+On the CUDA **field** search with color placed **at the pose** (mode 2), a
+build with the selectable similarity reports columns 0-4 (the three ratios, the
+shape volume `V_AB` and the color volume) that differ from the parent's build
+in the last bits on some pairs. Measured on 4,096 pairs (8 atoms plus 3 color
+features per side, `start_mode=1`, 25 steps, mixing 0.5, canonical interaction
+matrix): **557 rows (13.6%) differ; the largest relative difference is 1.0e-6;
+the pose, the start quaternion, the self-overlaps and every other column are
+bit-identical.** The other three CUDA color paths -- analytic at the pose,
+analytic in the gradient, field in the gradient -- are bit-identical to the
+parent on the same panel, as is CUDA shape-only on both searches
+(16,384 pairs, 4 and 10 starts) and the CPU defaults.
+
+What is **not** known. The cause. The working hypothesis is a code-generation
+effect: this change added three scalar parameters and a branch to every kernel
+that ends in a divide, and a comment in `kernels.cu` (the Adagrad `OPT = 0`
+restoration) records that one extra inlined call changed what `ptxas` contracts
+into an FFMA and left only 1.3% of rows bit-identical on a 100-step trajectory.
+That was a different kernel and a larger effect; it shows the mechanism is real,
+not that it is this one. It has not been confirmed
+by building the intermediate commits; the cheaper alternative -- that the
+stage-1 raw-overlap selection of section 4i moved it -- is contradicted only
+indirectly, because shape-only field search, which that change also touches, is
+bit-identical. What is also **not** known: whether other panels, atom counts,
+start modes, step counts or architectures show the same thing. One panel, one
+GPU architecture, one toolkit build were measured; nothing here says the other
+three color paths are bit-identical elsewhere.
+
+**Why it is declared and not chased.** It is float32-scale movement in
+reported ratios and volumes on one search mode, the pose is unchanged, and a
+fix would mean template-specializing the default instantiation of the field
+kernel against a hypothesis that has not been confirmed. Section 2 permits no
+*undeclared* bitwise change to Tier 3; this is the declaration.
+
+**Consequences.** Anything that pins CUDA field mode-2 output bit-for-bit
+against a build of the parent must be regenerated; none of the committed
+fixtures does (`color_field_fixture.npz` and the golden fixtures pin supplied
+poses or other arms, and the full suite passes). The earlier statements in this
+change's commit trail that "defaults are bit-identical to main" on CUDA were
+checked against the wrong parent for part of the history and should be read as
+superseded by this section.
+
+**Verdict.** Declared. Open for whoever next has a quiet GPU: build the
+intermediate commits (`54afcfe`, `464be9d`) and rerun
+`cuda_color_capture`-style comparisons to attribute it, and widen the panel
+before relying on any bit-identity claim for the other color paths.
 
 ## 5. What a run must record
 

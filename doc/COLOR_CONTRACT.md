@@ -356,13 +356,12 @@ of a family: `C / (wa*A + wb*B + wc*C)` for three coefficients, with `A` the
 Tversky of query weight `X` is `(X, 1-X, 0)`. `roshambo3.similarity` is the one
 definition; backends receive the three numbers rather than a name.
 
-**What does not change.** Columns 3 to 8 are the volumes and self-overlaps and
-do not depend on the similarity. In `shape_only` and `shape_pose_color_rescore`
-the pose, the winning start and every volume are therefore bit-identical across
-similarities, and only columns 0 to 2 differ -- each a pure function of the
-volume columns. That is asserted as byte identity, not a tolerance. In
-`combo_optimal` it does not hold: the similarity is part of the objective, so
-the poses can differ.
+**What does not change.** In `shape_only` and `shape_pose_color_rescore` the
+search never reads the similarity: the pose, the winning start and every volume
+(columns 3 to 19) are bit-identical across similarities, and only columns 0 to 2
+differ -- each a pure function of the volume columns. That is asserted as byte
+identity, not a tolerance. In `combo_optimal` none of this holds: the similarity
+is part of the objective, so poses, and with them the volumes, can differ.
 
 **The guard (section 6) generalizes, and its reading weakens at the ends.**
 `den <= 0` still reports `0.0`. For the Tanimoto, or a Tversky with
@@ -385,7 +384,10 @@ divided by the channel's `A + B`, so they apply the residual
 `(wa*A + wb*B) * (A+B) / den^2`: `((A+B)/den)^2` for the Tanimoto, and
 `(A+B)/den` -- not a square -- for a Tversky. The CPU direction is checked
 against the float64 oracle's central difference
-(`tests/test_similarity.py::TestTheMixedDescentDirection`); the GPU weights are
-checked behaviorally, by recovering a known pharmacophore alignment
+(`tests/test_similarity.py::TestTheMixedDescentDirection`). The CUDA and Metal
+weights are **not** checked directly. They are exercised by pose recovery
 (`tests/test_similarity_fragment.py`, `tests/test_similarity_cuda.py`,
-`tests/test_similarity_metal.py`).
+`tests/test_similarity_metal.py`), which would be expected to degrade with a
+badly wrong channel weight but does not isolate it: a modest error in the
+relative weight could still recover the toy's pose. The CUDA weight was derived
+and reviewed independently, and the Metal shader has not been run at all.
