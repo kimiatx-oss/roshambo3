@@ -333,6 +333,10 @@ What differs from the Tanimoto:
 Metal implements the same similarities in its shader. That implementation is
 new and experimental: it has not yet been run on Apple hardware.
 
+A [penalty field](#penalty-fields) composes with either similarity; see
+[Similarity and penalty together](#similarity-and-penalty-together) for what the
+two mean in combination and which routes support which.
+
 #### Placing a fragment with color
 
 For a small fragment the shape landscape can be flat: it fits equally well in
@@ -416,10 +420,75 @@ It works with field search on the CPU worker route and on CUDA, and on Metal
 (implemented but not yet validated on Apple hardware, so it needs
 `ROSHAMBO3_ALLOW_UNVERIFIED_METAL_PENALTY=1`), and is refused by name
 elsewhere (analytic search, the ordinary CPU route). `mu = 0` or
-no penalty is the unpenalized screen exactly. The penalized Tanimoto is not a
-normalized similarity: it can be negative. See
+no penalty is the unpenalized screen exactly. The penalized similarity is not a
+normalized one: it can be negative. See
 [doc/PENALTY_FIELD.md](doc/PENALTY_FIELD.md) for the definition, units,
-frames and backend behavior.
+frames and backend behavior, and
+[Similarity and penalty together](#similarity-and-penalty-together) for how it
+combines with a Tversky.
+
+### Similarity and penalty together
+
+The two features are independent and compose: `ScreenConfig(similarity="tversky",
+tversky_weight=1.0, penalty=spec)` scores with a wall and reports a Tversky.
+
+**What the numbers mean.** The penalty is subtracted from the cross overlap only
+(`V' = V - mu * E`), and the reported ratio is then the requested similarity
+applied to `V'`, with the self-overlaps untouched:
+
+```text
+Tanimoto   V' / (A + B - V')          the wall shrinks the numerator AND grows the denominator
+Tversky    V' / (X*A + (1-X)*B)       the wall shrinks the numerator only
+```
+
+The wall belongs to the library atoms (it is their overlap with the receptor),
+so `X` does not weight it; `X` changes what it is measured against. At `X = 1`
+a clash costs the same score whatever the library molecule's size; at `X = 0` it
+costs the fraction of the molecule that clashes. Consequences to plan for:
+
+* **`mu` is not portable between similarities, or between values of `X`.**
+  Recalibrate it against column 20 (the volume the wall removed, identical under
+  every similarity).
+* **Scores can be very negative** under a Tversky with a wall, and are not
+  bounded below by -1 as a penalized Tanimoto is.
+* **In shape and rescore modes the search is the same under either similarity**
+  (the wall is in the field the search samples, and both ratios increase in `V'`
+  at fixed self-overlaps), so the pose, the winning start and columns 3 to 20 are
+  bit-identical across similarities and only columns 0 to 2 differ. **In combo
+  mode this does not hold**: the similarity is part of the objective, so poses
+  differ, and the wall's pull relative to color changes with the similarity.
+  `mixing` needs retuning along with `mu`.
+* A saved row can be re-read under another `X` from columns 3, 5 and 6 (column 3
+  is already the penalized overlap), but a top-K list cannot be re-ranked.
+
+**Provenance.** `Engine.run` records both on the sink; `TopK.merge_sinks`
+refuses sinks scored under different similarities or different penalties;
+`QueryHits` carries `similarity`, `tversky_weight` and `penalty`; and
+`to_table()` / the CLI's CSV carry the similarity (and the `penalty` column when
+a wall was used).
+
+**What works where.** "Yes" is exercised by the test suite on the platforms that
+have it; "refused" means the request raises by name rather than running without
+the feature.
+
+| route | Tversky (shape, rescore, combo) | penalty (shape, rescore, combo) | both |
+|---|---|---|---|
+| CPU, ordinary route (`Engine(backend="cpu")`, `api.screen` default on CPU) | yes | **refused** | n/a |
+| CPU worker route (`cpu_worker=CPUWorkerOptions(...)`) | yes | yes | yes |
+| CUDA, field search | yes | yes (default dispatch only; other configurations refused by name) | yes |
+| CUDA, analytic search | yes | **refused** | n/a |
+| Metal (field search only) | implemented, **not run on Apple hardware** | implemented, **not run**; needs `ROSHAMBO3_ALLOW_UNVERIFIED_METAL_PENALTY=1` | not run |
+
+Also: `legacy_combo_gradient` (ROSHAMBO2's equal channel weights) is refused with
+a Tversky. The molecule-level reducers (`level="molecule"`) work with both on
+the CPU worker route and on CUDA. On CUDA the penalty is also refused with a
+non-default update rule and with search diagnostics (`winning_starts`,
+`start_objectives`); on Metal, with fixed-pose replay.
+
+**Not exposed yet.** The command line has `--similarity` and `--tversky-weight`
+but no penalty option (a wall is built from a receptor in Python and passed in
+`ScreenConfig`). The web application exposes neither: its screens are always
+Tanimoto without a wall, and say so (the labels default to that).
 
 ### CPU resources and engine reuse
 

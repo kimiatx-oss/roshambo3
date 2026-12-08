@@ -272,6 +272,51 @@ class TestTheCpuScreenReportsIt:
         assert not tanimoto_rows[:, PENALTY_OVERLAP].any()
 
 
+class TestEveryCpuShapeArmReportsIt:
+    """The CPU has several shape search arms (scalar analytic, query-atom and
+    library-atom grains, the conformer-SIMD grain at widths 1, 8 and 16) and each
+    forms its own per-pair result before the ratio is recomputed from the
+    overlaps. Start selection was rewritten in every one of them, so each must be
+    shown to report the requested similarity and to leave the search alone."""
+
+    ARMS = [(-1, 1, False), (0, 1, False), (1, 1, False), (1, 8, False),
+            (2, 1, True), (2, 8, True), (2, 16, True)]
+
+    @staticmethod
+    def _width_available(width):
+        from roshambo3.backend import cpu
+        if width == 1:
+            return True
+        need = {8: "X86_64_V3", 16: "X86_64_V4"}.get(width)
+        try:
+            return need in set(cpu.extension().compiled_targets().split(","))
+        except Exception:
+            return False
+
+    @pytest.mark.parametrize("arm", ARMS, ids=lambda a: f"grain{a[0]}-w{a[1]}")
+    @pytest.mark.parametrize("x", [0.0, 1.0])
+    def test_the_arm_reports_the_tversky_and_leaves_the_search_alone(
+            self, panel, arm, x):
+        from roshambo3.backend import cpu
+        grain, width, poly = arm
+        if not self._width_available(width):
+            pytest.skip(f"this build does not carry width {width}")
+        knobs = dict(grain=grain, width=width, poly=poly)
+        base = cpu.score_pairs(**panel, **knobs)
+        got = cpu.score_pairs(**panel, **knobs, similarity="tversky",
+                              tversky_weight=x)
+        c = S.coefficients("tversky", x)
+        want = np.array([S.evaluate(float(r[OVERLAP]), float(r[SELF_Q]), float(r[SELF_L]), c)
+                         for r in got])
+        np.testing.assert_allclose(got[:, TAN_SHAPE].astype(np.float64), want,
+                                   rtol=2e-5, atol=1e-7)
+        keep = [k for k in range(N_SCORE_COLUMNS) if k not in (TAN_COMBO, TAN_SHAPE)]
+        np.testing.assert_array_equal(
+            np.ascontiguousarray(base[:, keep]).view(np.uint8),
+            np.ascontiguousarray(got[:, keep]).view(np.uint8))
+        assert not np.array_equal(base[:, TAN_SHAPE], got[:, TAN_SHAPE])
+
+
 class TestItRefusesRatherThanReportingSomethingElse:
     """A screen that cannot honor the request must say so.
 

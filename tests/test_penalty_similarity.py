@@ -33,7 +33,8 @@ import pytest
 from roshambo3 import similarity as S
 from roshambo3.backend import cpu, cuda
 from roshambo3.optimizer import lr_t_for_steps
-from roshambo3.penalty import PenaltySpec
+from roshambo3.engine import ScreenConfig
+from roshambo3.penalty import GaussianWall, PenaltySpec
 from roshambo3.reference import penalty as ref
 from roshambo3.scores import N_SCORE_COLUMNS, PENALTY_OVERLAP
 from tests.cpu_retained_field import FAST_SHAPE
@@ -244,3 +245,44 @@ class TestOnCuda:
             keep = [k for k in range(N_SCORE_COLUMNS) if k not in (0, 1, 2)]
             np.testing.assert_array_equal(base[:, keep].view(np.uint32),
                                           rows[:, keep].view(np.uint32))
+
+    @pytest.mark.parametrize("x", [0.0, 1.0])
+    def test_the_engine_with_a_wall_and_a_tversky_reduces_on_the_device(
+            self, tmp_path, x):
+        """The whole CUDA engine path with both features: dense scores, the
+        device top-K and the molecule-level reducer. The device top-K must equal
+        a re-rank of the dense scores on column 0, the molecule list must be
+        ordered on it, and every returned row must carry the wall (column 20)
+        and be the Tversky of its own volume columns."""
+        from roshambo3.engine import (DenseScores, Engine, MoleculeTopK,
+                                      R3gSource, TopK, from_arrays)
+        from roshambo3.numerics import WIRE_QUANT_STEP, rank_order
+        from tests.codec_fixtures import make_codec_fixture
+        from tests.test_penalty_cuda import _slab_points
+
+        fx = make_codec_fixture(tmp_path / "corpus", color_layout="none")
+        queries = from_arrays(
+            [fx.shape_xyz_i16[0, :, :int(fx.n_real[0])].T.astype(np.float32)
+             * np.float32(WIRE_QUANT_STEP)], ["q"])
+        xyz = queries.coords[0, :int(queries.n_real[0]), :3].astype(np.float64)
+        wall = GaussianWall(_slab_points() + xyz.mean(axis=0), weights=1.0,
+                            beta=0.4, pad_a=10.0, taper_a=4.0)
+        cfg = ScreenConfig(penalty=PenaltySpec(wall, 16.0), **_tversky(x))
+        engine = Engine(device_id=0)
+        src = lambda: R3gSource(fx.corpus, color=False)  # noqa: E731
+        _, dense = engine.run(src(), queries, cfg, DenseScores())
+        k = 6
+        _, hits = engine.run(src(), queries, cfg, TopK(k))
+        _, mols = engine.run(src(), queries, cfg, MoleculeTopK(k))
+        order = rank_order(dense.scores[0, :, 0], dense.gids)[:k]
+        np.testing.assert_array_equal(hits[0][1], dense.gids[order])
+        np.testing.assert_array_equal(hits[0][0], dense.scores[0, order])
+        c = S.coefficients("tversky", x)
+        rows, gids = mols[0]
+        assert len(set(gids.tolist())) == len(gids)
+        assert (np.diff(rows[:, 0]) <= 0).all()
+        assert (rows[:, PENALTY_OVERLAP] > 0).any()
+        for row in rows:
+            assert row[1] == pytest.approx(
+                S.evaluate(float(row[3]), float(row[5]), float(row[6]), c),
+                rel=5e-5, abs=1e-6)

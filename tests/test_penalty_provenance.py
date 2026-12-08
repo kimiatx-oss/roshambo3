@@ -194,3 +194,36 @@ def test_a_ratio_that_rounds_to_the_old_marker_is_still_recomputed(
     # and the Tanimoto under the same wall really does reach the marker value
     tan = _cpu_rows(anchor, spec)
     assert (tan[:, 1] == -1.0).any(), "the wall must be heavy enough to collide"
+
+
+@pytest.mark.parametrize("x", [None, 1.0])
+def test_the_cpu_worker_route_reduces_at_the_molecule_level_with_a_wall(
+        tmp_path, x):
+    """`MoleculeTopK` on the worker route, with a wall and with a Tversky: the
+    returned rows must carry the wall and be the requested similarity of their
+    own volume columns, ordered on column 0."""
+    from roshambo3.engine import (CPUWorkerOptions, MoleculeTopK, R3gSource)
+    from roshambo3.numerics import WIRE_QUANT_STEP
+    from tests.codec_fixtures import make_codec_fixture
+    from tests.test_cpu_penalty_field import _query_wall
+    fx = make_codec_fixture(tmp_path / "corpus", color_layout="none")
+    queries = from_arrays(
+        [fx.shape_xyz_i16[0, :, :int(fx.n_real[0])].T.astype(np.float32)
+         * np.float32(WIRE_QUANT_STEP)], ["q"])
+    source = R3gSource(fx.corpus, color=False, tile=False, workers=1,
+                       prefetch_depth=0)
+    cfg = ScreenConfig(
+        cpu_worker=CPUWorkerOptions("recompute", workers=1),
+        penalty=PenaltySpec(_query_wall(queries), 16.0),
+        **({} if x is None else _tversky(x)))
+    _, res = Engine(backend=cpu, pinned=False).run(source, queries, cfg,
+                                                   MoleculeTopK(5))
+    rows, gids = res[0]
+    assert len(gids) > 0 and len(set(gids.tolist())) == len(gids)
+    assert (np.diff(rows[:, 0]) <= 0).all()
+    assert (rows[:, PENALTY_OVERLAP] > 0).any()
+    c = S.coefficients("tanimoto" if x is None else "tversky", x)
+    for row in rows:
+        assert row[1] == pytest.approx(
+            S.evaluate(float(row[3]), float(row[5]), float(row[6]), c),
+            rel=5e-5, abs=1e-6)

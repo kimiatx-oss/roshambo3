@@ -278,6 +278,43 @@ class TestTheDeviceTopKIsRankedOnTheSimilarity:
         assert differs, "fixture cannot distinguish a Tversky ranking"
 
 
+    @pytest.mark.parametrize("x", [0.0, 1.0])
+    def test_the_molecule_level_reducer_ranks_on_the_similarity(
+            self, live_cuda, written, x):
+        """`MoleculeTopK` keeps each molecule's best conformer and ranks the
+        molecules. Under a Tversky 'best' and the ranking must both be on the
+        Tversky column: compare with the same reduction done on the host from
+        the unreduced scores. Nothing else exercised the molecule level with a
+        similarity at all."""
+        from roshambo3.engine import MoleculeTopK
+        corpus, color, gen = written
+        qs, _, _ = query_and_identity(corpus, color, gen)
+        cfg = ScreenConfig(color=color, mixing=0.5 if color else 0.0,
+                           similarity="tversky", tversky_weight=x)
+        k = 4
+        with closing(Engine(backend="cuda")) as engine:
+            source = lambda: R3gSource(corpus, color=color,  # noqa: E731
+                                       color_generator=gen,
+                                       conformers_per_launch=65536,
+                                       prefetch_depth=0)
+            _, dense = engine.run(source(), qs, cfg, DenseScores())
+            _, hits = engine.run(source(), qs, cfg, MoleculeTopK(k=k))
+        counts = np.array([int(g["n_conf"]) for g in corpus.group_table])
+        edges = np.cumsum([1, 3, 7, 40, 2, 17, 5, 33, 1])   # the fixture's molecules
+        mol_of = np.searchsorted(edges, dense.gids, side="right")
+        assert counts.sum() == edges[-1]
+        for qi, (rows, gids) in enumerate(hits):
+            col = dense.scores[qi, :, 0]
+            best = []
+            for m in np.unique(mol_of):
+                idx = np.flatnonzero(mol_of == m)
+                top = idx[rank_order(col[idx], dense.gids[idx])[0]]
+                best.append(top)
+            best = np.array(best)
+            order = best[rank_order(col[best], dense.gids[best])[:k]]
+            np.testing.assert_array_equal(gids, dense.gids[order])
+            np.testing.assert_array_equal(rows, dense.scores[qi, order])
+
     def test_the_sink_is_stamped_and_the_hits_are_labelled(self, live_cuda,
                                                            written):
         corpus, color, gen = written
