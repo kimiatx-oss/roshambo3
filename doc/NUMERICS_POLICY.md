@@ -970,20 +970,34 @@ promised.
 
 ## 4j. CUDA field, color rescored at the pose: columns 0-4 move by float32 noise
 
-**Found late, while comparing a build of this change against a build of its
-parent for the similarity work; unexplained; declared rather than fixed.**
+**Found while comparing a build of the similarity work against a build of its
+parent; re-measured on the merged branch (similarity + penalty field) against
+`main` over a 48-configuration grid; the cause is still unknown; declared rather
+than fixed.**
 
-On the CUDA **field** search with color placed **at the pose** (mode 2), a
-build with the selectable similarity reports columns 0-4 (the three ratios, the
-shape volume `V_AB` and the color volume) that differ from the parent's build
-in the last bits on some pairs. Measured on 4,096 pairs (8 atoms plus 3 color
-features per side, `start_mode=1`, 25 steps, mixing 0.5, canonical interaction
-matrix): **557 rows (13.6%) differ; the largest relative difference is 1.0e-6;
-the pose, the start quaternion, the self-overlaps and every other column are
-bit-identical.** The other three CUDA color paths -- analytic at the pose,
-analytic in the gradient, field in the gradient -- are bit-identical to the
-parent on the same panel, as is CUDA shape-only on both searches
-(16,384 pairs, 4 and 10 starts) and the CPU defaults.
+On the CUDA **field** search with color placed **at the pose** (mode 2), the
+branch reports columns 0-4 (the three ratios, the shape volume `V_AB` and the
+color volume) that differ from `main`'s build in the last bits on some pairs.
+
+**Measurement.** `main` (`bdfea1c`, CUDA source hash `36c7ecd65e46`) against the
+merged branch (CUDA source hash `28d1a1b2ea89`), same toolkit, same device, same
+inputs, 4,096 pairs per cell, mixing 0.5: query/library atom counts 8 and 14,
+plus 3 color features each, every combination of `start_mode` 1 and 2 and 25 and
+100 steps, for the shape-only analytic and field searches and all four color
+paths (analytic and field, at the pose and in the gradient). Compared bit for
+bit, with the new penalty column required to be exactly zero.
+
+| path | cells | pairs that differ |
+|---|---|---|
+| **field, color at the pose (mode 2)** | 8 of 8 | **531 to 620 of 4,096 (13% to 15%) in every cell**; columns 0-4 only; largest relative difference 1.15e-6; pose, start quaternion, self-overlaps and every other column bit-identical |
+| field, color in the gradient | 8 | **0** |
+| field, shape only | 8 | **0** |
+| analytic, color in the gradient | 8 | **0** |
+| analytic, color at the pose and shape only, **4 starts** | 8 | **0** |
+| analytic, **10 starts** (`start_mode=2`) | 8 | 1 to 10 of 4,096 in 6 of the 8 cells, from the start-selection tie rule of section 4i, **not** from this section; those rows have a different pose and so differ in more columns (largest relative difference in a ratio column 2.0e-3, color at the pose) |
+
+So the effect is specific to one path, is present in every configuration
+measured, and has a stable rate. It is not specific to the panel.
 
 What is **not** known. The cause. The working hypothesis is a code-generation
 effect: this change added three scalar parameters and a branch to every kernel
@@ -991,14 +1005,14 @@ that ends in a divide, and a comment in `kernels.cu` (the Adagrad `OPT = 0`
 restoration) records that one extra inlined call changed what `ptxas` contracts
 into an FFMA and left only 1.3% of rows bit-identical on a 100-step trajectory.
 That was a different kernel and a larger effect; it shows the mechanism is real,
-not that it is this one. It has not been confirmed
-by building the intermediate commits; the cheaper alternative -- that the
-stage-1 raw-overlap selection of section 4i moved it -- is contradicted only
-indirectly, because shape-only field search, which that change also touches, is
-bit-identical. What is also **not** known: whether other panels, atom counts,
-start modes, step counts or architectures show the same thing. One panel, one
-GPU architecture, one toolkit build were measured; nothing here says the other
-three color paths are bit-identical elsewhere.
+not that it is this one. It has not been confirmed by building the intermediate
+commits. The alternative -- that the stage-1 raw-overlap selection of section
+4i moved it -- is contradicted only indirectly: shape-only field search, which
+that change also touches, is bit-identical in all 8 cells. Also not known:
+other architectures, other toolkit builds, library and query sizes beyond 14
+atoms, color feature counts other than 3, and mixing other than 0.5 were not
+measured; the penalty-merge kernel variant added by the other half of this
+merge is a separate template cell and is not exercised by any of these runs.
 
 **Why it is declared and not chased.** It is float32-scale movement in
 reported ratios and volumes on one search mode, the pose is unchanged, and a
@@ -1007,17 +1021,19 @@ kernel against a hypothesis that has not been confirmed. Section 2 permits no
 *undeclared* bitwise change to Tier 3; this is the declaration.
 
 **Consequences.** Anything that pins CUDA field mode-2 output bit-for-bit
-against a build of the parent must be regenerated; none of the committed
-fixtures does (`color_field_fixture.npz` and the golden fixtures pin supplied
-poses or other arms, and the full suite passes). The earlier statements in this
-change's commit trail that "defaults are bit-identical to main" on CUDA were
-checked against the wrong parent for part of the history and should be read as
-superseded by this section.
+against a build of `main` must be regenerated; none of the committed fixtures
+does (`color_field_fixture.npz` and the golden fixtures pin supplied poses or
+other arms, and the full suite passes). The earlier statements in this change's
+commit trail that "defaults are bit-identical to main" on CUDA were checked
+against the wrong parent for part of the history and should be read as
+superseded by this section. The corrected statement is the table above: on the
+configurations measured every other CUDA path is bit-identical to `main` at the
+shipped start mode.
 
-**Verdict.** Declared. Open for whoever next has a quiet GPU: build the
-intermediate commits (`54afcfe`, `464be9d`) and rerun
-`cuda_color_capture`-style comparisons to attribute it, and widen the panel
-before relying on any bit-identity claim for the other color paths.
+**Verdict.** Declared, now with a stable and wider measurement. Still open:
+build the intermediate commits (`54afcfe`, `464be9d`) and rerun the same grid
+to attribute it (`bench/cuda_wide_capture.py` is that grid as a tool; it imports
+nothing the branch added, so `capture` runs against any of them).
 
 ## 5. What a run must record
 
