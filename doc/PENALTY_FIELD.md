@@ -177,7 +177,11 @@ unpenalized screen. Reference points for choosing it: one fully overlapped atom
 pair contributes about 20.6 cubic Angstrom to `V`, a 15-heavy-atom ligand has
 `V_AA` of about 640, and a default hinge atom sitting on a receptor atom has `W`
 of 8.4. A `mu` of 4 to 32 therefore makes one such clash cost between about 1.5
-and 13 atom pairs of overlap. Calibrate `mu` against column 20 (`penalty_overlap = mu * E`) on a screen of
+and 13 atom pairs of overlap. `mu * (the lattice's largest node)` may not exceed 32752 on CUDA (its merged
+search field is half precision) or 1e9 on the CPU; a larger weight is refused
+with a message, not rounded or clamped. (The CPU limit is far above anything one
+would calibrate; it exists so that a score always means something and so that no
+ratio can be driven onto a sentinel value.) Calibrate `mu` against column 20 (`penalty_overlap = mu * E`) on a screen of
 known binders: it is the volume the wall removed from each result.
 
 ### The penalty under a Tversky
@@ -226,13 +230,9 @@ pose; so the wall's pull relative to color changes with the similarity, and
 `mixing` needs recalibrating along with `mu`.
 
 Two limits. Scores are unbounded below under a Tversky, so anything downstream
-that treats `-1` or `[0, 1]` as special needs auditing. And the CPU does not
-bound `mu`: at `mu` around `1e10` or more a penalized ratio can round to exactly
-the `-1.0` the CPU's field arm uses for "no start was taken", and such a row is
-then reported as that marker rather than recomputed from its volumes (CUDA
-refuses `mu` past the half-precision range, so cannot reach it). No realistic
-weight is anywhere near this; it is recorded because the guard is a value, not a
-flag.
+that treats `-1` or `[0, 1]` as special needs auditing. And `mu` is capped on
+every backend (see "Choosing mu"), so a score cannot be driven to a magnitude
+where its digits mean nothing.
 
 ## 5. Modes
 
@@ -250,14 +250,25 @@ scores shape:
 
 ## 6. Reporting
 
-Column 1 (`tanimoto_shape`) and column 3 (`overlap_volume`) report the
-penalized `T'` and `V'_AB`, so every existing identity and bound check holds
-(`V' <= V`). The subtracted volume `mu * E` is column 20, `penalty_overlap`
-(`scores.PENALTY_OVERLAP`); the unpenalized overlap is
-`overlap_volume + penalty_overlap`. Without a penalty the column is exactly
-0.0 and every other column is bit-identical to the layout before it existed
-(`scores.BASELINE_COLUMNS`). `E` is evaluated from the lattice at the winning
-pose; `V_AB` stays the exact analytic overlap.
+**Provenance.** A row does not say that a wall was there, so a screen records it
+the way it records the similarity. `Engine.run` stamps the penalty's identity
+(the field(s) and `mu`; `None` for no penalty, which `mu = 0` also is, being the
+baseline exactly) on the sink; `TopK.merge_sinks` refuses sinks stamped
+differently; hits carry it as `QueryHits.penalty` and `to_table()` adds a
+`penalty` column when any hit has one. A sink that cannot carry the stamp is
+refused under a penalty rather than silently losing it. Sinks handed to a
+`cpu_worker` run are only requests (that route returns its results directly), so
+merging those goes through `TopK.merge` on the returned arrays, which cannot
+check provenance; `merge_sinks` says so instead of failing obscurely.
+
+**One field, many queries.** A spec built from a single field serves every
+query, as a statement about each query's PREPARED frame. That is right for a
+wall written in prepared coordinates and wrong for a receptor in the input
+frame, where it is a different wall in every query's frame and all but one are
+misplaced with no other symptom. The two cannot be told apart from the spec, so
+it is accepted; when the `QuerySet` records differing frames the screen warns.
+For a receptor, build the spec per query with `PenaltySpec.for_receptor`, which
+is checked against the queries it was built for.
 
 ## 7. Backends
 

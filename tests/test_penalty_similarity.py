@@ -205,3 +205,42 @@ class TestOnCuda:
             order = rank_order(mine[:, 1], np.arange(N_LIBRARY, dtype=np.int64))[:k]
             np.testing.assert_array_equal(gids, order)
             assert (np.diff(scores[:, 1]) <= 0).all()
+
+    @pytest.mark.parametrize("placement", ["AT_POSE", "IN_GRADIENT"])
+    @pytest.mark.parametrize("x", [0.0, 1.0])
+    def test_color_modes_with_a_wall_and_a_tversky(self, anchor, placement, x):
+        """Mode 2 (color at the pose) and mode 3 (color in the gradient), with a
+        wall and a Tversky, on the device. No test anywhere ran CUDA color with a
+        penalty at all before this. Every ratio column must be the requested
+        similarity of its own row's volume columns, with column 0 the exact mix;
+        in mode 2 the search is the shape-only search, so everything but columns
+        0-2 must also be bit-identical to the Tanimoto run under the same wall."""
+        from bench.numerics_cuda_winners import gpu_inputs
+        from roshambo3.backend.spec import ColorPlacement, PoseSearch, UpdateRule
+        from tests.test_cpu_penalty_field import _combo_data
+        data = gpu_inputs(_combo_data(anchor))
+        spec = PenaltySpec(_wall(), MU)
+
+        def run(**kw):
+            return cuda.score_pairs(
+                **data, pose_search=PoseSearch.FIELD,
+                update_rule=UpdateRule.ADAGRAD_EXP, field_spacing_a=SPACING,
+                color=True, mixing=0.5, start_mode=1, steps=25,
+                color_placement=getattr(ColorPlacement, placement),
+                library_color_offset=-1, penalty=spec, **kw)
+
+        rows = run(**_tversky(x))
+        c = S.coefficients("tversky", x)
+        assert np.isfinite(rows).all() and (rows[:, PENALTY_OVERLAP] > 0).any()
+        for row in rows:
+            shape_t = S.evaluate(float(row[3]), float(row[5]), float(row[6]), c)
+            color_t = S.evaluate(float(row[4]), float(row[7]), float(row[8]), c)
+            assert row[1] == pytest.approx(shape_t, rel=5e-5, abs=1e-6)
+            assert row[2] == pytest.approx(color_t, rel=5e-5, abs=1e-6)
+            assert row[0] == pytest.approx(0.5 * row[1] + 0.5 * row[2],
+                                           rel=5e-5, abs=1e-6)
+        if placement == "AT_POSE":
+            base = run()
+            keep = [k for k in range(N_SCORE_COLUMNS) if k not in (0, 1, 2)]
+            np.testing.assert_array_equal(base[:, keep].view(np.uint32),
+                                          rows[:, keep].view(np.uint32))

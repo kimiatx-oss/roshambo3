@@ -79,6 +79,13 @@ class QueryHits:
     similarity: str = "tanimoto"
     tversky_weight: "Optional[float]" = None
 
+    #: The penalty field the scores were taken under: its identity (field(s) and
+    #: mu), or None for none. Same reasoning, same position rule. With a wall,
+    #: columns 0, 1 and 3 are penalized quantities (``V' = V - mu*E``) and
+    #: column 20 says how much was removed, but nothing in a row says that a
+    #: wall was there at all.
+    penalty: "Optional[str]" = None
+
     def __len__(self) -> int:
         return int(self.gids.size)
 
@@ -285,8 +292,9 @@ class ScreenResult:
     def to_table(self, query: Optional[int] = None) -> dict:
         """A flat, plain-Python table of hits. Column names, not indices.
 
-        Carries a ``similarity`` column, and ``tversky_weight`` when any row
-        has one. The score columns keep their historical ``tanimoto_*`` names
+        Carries a ``similarity`` column, ``tversky_weight`` when any row has
+        one, and ``penalty`` (the penalty field's identity) when any row was
+        scored under one. The score columns keep their historical ``tanimoto_*`` names
         because they are the row layout and renaming them would break every
         existing reader -- which is exactly why the similarity has to be said
         somewhere: on a Tversky run those columns do not hold Tanimotos, and an
@@ -303,10 +311,14 @@ class ScreenResult:
                        for h in rows)
         if weighted:
             cols["tversky_weight"] = []
+        penalized = any(getattr(h, "penalty", None) is not None for h in rows)
+        if penalized:
+            cols["penalty"] = []
         for h in rows:
             self._ensure_hit_identity(h)
             sim = getattr(h, "similarity", "tanimoto")
             weight = getattr(h, "tversky_weight", None)
+            penalty = getattr(h, "penalty", None)
             for i in range(len(h)):
                 cols["query"].append(h.query_name)
                 cols["gid"].append(int(h.gids[i]))
@@ -318,6 +330,8 @@ class ScreenResult:
                 if weighted:
                     cols["tversky_weight"].append(
                         None if weight is None else float(weight))
+                if penalized:
+                    cols["penalty"].append(penalty)
         return cols
 
     def to_pandas(self, query: Optional[int] = None):

@@ -428,6 +428,7 @@ optimize_block_conformer(Tag d, const Conformer& a, const LaneBlock& blk,
         // A lane that took no start keeps the -1 sentinel, exactly as before.
         const bool taken = best_sel[size_t(l)] >= 0.0f;
         out[l].s_ab = taken ? best_sel[size_t(l)] : 0.0f;
+        out[l].started = taken;
         out[l].tanimoto_shape = -1.0f;
         if (taken) {
             const float den = s_aa + blk.s_bb[size_t(l)] - out[l].s_ab;

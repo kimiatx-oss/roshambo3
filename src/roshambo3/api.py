@@ -338,6 +338,7 @@ def screen(queries: Union[PathLike, QuerySet, Sequence],
                       rank_col=sink.rank_col, level=level,
                       similarity=getattr(sink, "similarity", "tanimoto"),
                       tversky_weight=getattr(sink, "tversky_weight", None),
+                      penalty=getattr(sink, "penalty", None),
                       mol_id=catalog.mol_ids(ids), conf_idx=catalog.conf_indices(ids))
             for i, (sc, ids) in enumerate(per_query)]
     return ScreenResult(hits=hits, corpus=corp, stats=stats, _catalog=catalog)

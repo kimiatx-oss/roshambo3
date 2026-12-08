@@ -275,6 +275,7 @@
   ],
   "test_penalty_engine.py": [],
   "test_penalty_query_frames.py": [],
+  "test_penalty_provenance.py": [],
   "test_penalty_reference.py": [],
   "test_penalty_similarity.py": [
     "TestOnCuda"

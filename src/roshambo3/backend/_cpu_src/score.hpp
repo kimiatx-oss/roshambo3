@@ -361,6 +361,13 @@ struct PairResult {
     //: mu * E at the winning pose, in reduced overlap units (the penalty field's
     //: subtracted share of `s_ab`; doc/PENALTY_FIELD.md). Exactly 0 without one.
     float penalty_s = 0.0f;
+    //: Whether any start was taken. The "no start" marker in `tanimoto_shape`
+    //: (-1, or -inf on the winner-only field arm) is a VALUE, and a penalized
+    //: ratio is allowed to reach it: a heavy wall drives the Tanimoto toward -1
+    //: and float32 rounds it to exactly -1.0f. Whether to recompute the ratio
+    //: from the overlaps is therefore decided by this flag, never by comparing
+    //: the ratio with a sentinel.
+    bool started = false;
 };
 
 // --- the pose search -----------------------------------------------------
@@ -454,6 +461,7 @@ static inline PairResult optimize_pair(const Conformer& a, const Conformer& b,
             best_sel = s_ab;
             best.s_ab = s_ab;
             best.best_start = n;
+            best.started = true;
             have_start = true;
             float q_conj[4] = {q_start[0], -q_start[1], -q_start[2],
                                -q_start[3]};

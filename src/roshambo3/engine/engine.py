@@ -469,23 +469,30 @@ class Engine:
         # and TopK.merge's guard reads it with getattr, so without this the
         # guard sees "tanimoto" on every sink and never refuses anything. It
         # was dead code until here.
+        # The penalty is the same hazard: columns 0, 1 and 3 hold different
+        # quantities with and without a wall, and at different weights or walls,
+        # with nothing in the arrays to say which. Its identity names the field(s)
+        # and mu; None is "no penalty", which a spec with mu = 0 also is, since
+        # that is the baseline exactly.
+        early_penalty = _active_penalty(config)
         try:
             sink.similarity = config.similarity
             sink.tversky_weight = config.tversky_weight
+            sink.penalty = None if early_penalty is None else early_penalty.identity
         except AttributeError:
             # A user sink with __slots__ or a frozen dataclass cannot be
             # stamped. For the default that costs nothing -- an unstamped sink
-            # reads as the Tanimoto. For anything else it would silently
-            # recreate the dead guard: results labelled Tanimoto and merged
-            # with anything. Refuse instead.
-            if config.similarity != "tanimoto":
+            # reads as the Tanimoto with no penalty. For anything else it would
+            # silently recreate the dead guard: results labelled as the default
+            # and merged with anything. Refuse instead.
+            if config.similarity != "tanimoto" or early_penalty is not None:
                 raise TypeError(
-                    f"{type(sink).__name__} cannot record which similarity it "
-                    f"was scored under (similarity={config.similarity!r}); give "
-                    "it settable `similarity` and `tversky_weight` attributes, "
-                    "or the results could not be told apart from a Tanimoto "
-                    "screen's.") from None
-        early_penalty = _active_penalty(config)
+                    f"{type(sink).__name__} cannot record how it was scored "
+                    f"(similarity={config.similarity!r}, penalty="
+                    f"{'none' if early_penalty is None else 'set'}); give it "
+                    "settable `similarity`, `tversky_weight` and `penalty` "
+                    "attributes, or the results could not be told apart from a "
+                    "default screen's.") from None
         if early_penalty is not None:
             early_penalty.check_queries(queries)
 

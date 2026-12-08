@@ -21,6 +21,11 @@ What is pinned here:
       V'_AB = V_AB - mu * E,        E = sum_j W(x_j)
       T'    = V'_AB / (V_AA + V_BB - V'_AB)         (guarded like every Tanimoto)
 
+  (Written for the Tanimoto, the default. ``penalized_columns`` takes
+  ``similarity`` / ``tversky_weight`` and divides ``V'_AB`` as that similarity
+  does; under a Tversky the denominator does not contain ``V'_AB`` and ``T'`` is
+  not bounded below by -1.)
+
   ``V_AA`` and ``V_BB`` are untouched. Column 1 and column 3 report ``T'`` and
   ``V'_AB``; the subtracted volume ``mu * E`` is reported as ``penalty_overlap``.
   Column 0 stays ``(1 - mixing) * col1 + mixing * col2``, so a shape-only run

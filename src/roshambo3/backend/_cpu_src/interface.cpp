@@ -273,15 +273,15 @@ static const std::pair<const char*, const char*> kInertKnobs[] = {
     {"query_color_residency", "SM storage for the query's color plane"},
 };
 
-// The "no start was taken" marker in PairResult::tanimoto_shape is -1.0f (or
-// -infinity on the winner-only field arm). A taken start reports a real ratio,
-// which is >= 0 for any consistent input -- but the field arm selects on a
-// SAMPLED overlap that can undershoot below zero, giving a small NEGATIVE
-// ratio that is a genuine value. Testing `>= 0` therefore mistook that value
-// for the marker and passed it through un-recomputed, so under a Tversky such
-// a row reported a Tanimoto number. A real ratio cannot reach -1: that would
-// need an overlap more negative than the whole denominator.
-constexpr float kNoStartSentinel = -1.0f;
+// Whether a pair's ratio is recomputed from its overlaps is decided by
+// PairResult::started, NOT by comparing PairResult::tanimoto_shape with the "no
+// start was taken" marker (-1.0f, or -infinity on the winner-only field arm).
+// Comparing was wrong twice. Testing `>= 0` mistook a small negative ratio from
+// a SAMPLED field overlap for the marker. Testing `> -1` fixed that and then
+// failed under a penalty: a heavy wall drives the Tanimoto toward -1 and float32
+// rounds it to exactly -1.0f, which was passed through un-recomputed, so under
+// a Tversky such a row reported a Tanimoto number. A value cannot be both a
+// legal score and a marker; a flag can.
 
 void refuse_inert(const py::kwargs& kw) {
     const auto& inert = kInertKnobs;
@@ -932,15 +932,15 @@ py::array_t<float> score_pairs(
                     o(row, c) = 0.0f;
                 {
                     const PairResult& R = block_res[size_t(k)];
-                    // A negative tanimoto_shape is the "no start was taken"
-                    // sentinel and is passed through untouched; recomputing it
-                    // from the overlaps would turn it into a 0 that looks like
-                    // a scored row.
+                    // A pair that took no start keeps the marker value in
+                    // tanimoto_shape, untouched; recomputing it from the
+                    // overlaps would turn it into a 0 that looks like a scored
+                    // row.
                     float t_rep = R.tanimoto_shape;
                     if (field_report_field_score && R.s_ab_field >= 0.0f) {
                         t_rep = similarity_ratio(similarity, R.s_ab_field,
                                                  R.s_aa, R.s_bb);
-                    } else if (t_rep > kNoStartSentinel) {
+                    } else if (R.started) {
                         t_rep = similarity_ratio(similarity, R.s_ab, R.s_aa,
                                                  R.s_bb);
                     }
@@ -1030,6 +1030,14 @@ py::array_t<float> score_pairs(
         // aarch64) apply the penalty to the reported scores. Any other route
         // would search the merged field and then report unpenalized columns
         // with a zero penalty column, so it is refused instead.
+        //
+        // What does the refusing is two checks, not this one. The `penalty_route`
+        // test below only asks for width 8 and a lattice; the affine, coeff,
+        // edgefield, pairaos and unrolled arms, which do NOT take a penalty, are
+        // kept out by the `prepared_query_fields requires FP32 pipelined
+        // width8/unroll0` guard above (a penalty only exists on a prepared
+        // handle), and the batched arm by the guard on `field_batched`. If one of
+        // those is ever relaxed, this is where a penalty needs to be refused.
         bool any_penalty = false;
         for (const PenaltyTerm* penalty : penalties) any_penalty |= penalty != nullptr;
 #if defined(__AVX2__) || defined(__aarch64__)
@@ -1134,8 +1142,8 @@ py::array_t<float> score_pairs(
             if (field_report_field_score && res.s_ab_field >= 0.0f) {
                 t_rep = similarity_ratio(similarity, res.s_ab_field, res.s_aa,
                                          res.s_bb);
-            } else if (t_rep > kNoStartSentinel) {
-                // See the block path: the negative sentinel survives.
+            } else if (res.started) {
+                // See the block path: a pair with no start keeps its marker.
                 t_rep = similarity_ratio(similarity, res.s_ab, res.s_aa,
                                          res.s_bb);
             }

@@ -792,6 +792,7 @@ optimize_pair_field_with(const Conformer& a, const Conformer& b, const Field& f,
             for (int k = 0; k < 3; ++k)
                 best_t[k] = t[k];
             have_start = true;
+            best.started = true;
             const float q_conj[4] = {q_start[0], -q_start[1], -q_start[2],
                                      -q_start[3]};
             quat_mul(q, q_conj, best.pose_q);
@@ -935,6 +936,7 @@ inline void optimize_pairs_field_with(
                 for (int k = 0; k < 3; ++k)
                     best_t[p][k] = S.t[k][p];
                 have_start[p] = true;
+                out[p].started = true;
                 const float qq[4] = {S.q[0][p], S.q[1][p], S.q[2][p],
                                      S.q[3][p]};
                 quat_mul(qq, q_conj, out[p].pose_q);

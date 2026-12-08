@@ -219,6 +219,16 @@ class TopK:
                 f"these sinks scored different similarities ({', '.join(pretty)}), "
                 f"so their scores are not comparable and the merged list would "
                 f"be ordered by neither.")
+        # And the penalty: a wall (or a different weight) subtracts from the
+        # cross overlap, so columns 0, 1 and 3 are different quantities with and
+        # without one. mu = 0 is the baseline and stamps as None.
+        pens = {getattr(s, "penalty", None) for s in sinks}
+        if len(pens) != 1:
+            pretty = sorted("no penalty" if p is None else p for p in pens)
+            raise ValueError(
+                f"these sinks were scored under different penalty fields "
+                f"({'; '.join(pretty)}), so their scores are not comparable and "
+                f"the merged list would be ordered by neither.")
         ks = {s.k for s in sinks}
         if k is None:
             if len(ks) != 1:
@@ -237,8 +247,20 @@ class TopK:
                 f"retained, so the merged list cannot be the true global "
                 f"top-{k}: a molecule ranked {min(ks) + 1}st within its own "
                 f"partition was already discarded there.")
-        return TopK.merge([s.finalize() for s in sinks], k,
-                          rank_col=cols.pop())
+        parts = [s.finalize() for s in sinks]
+        empty = [i for i, part in enumerate(parts) if len(part) == 0]
+        if empty and len(empty) != len(parts):
+            raise ValueError(
+                f"sink(s) {empty} of the {len(parts)} passed to merge_sinks hold "
+                "no queries at all, while the others do. A sink given to a "
+                "cpu_worker run is only a REQUEST (k, rank column, level): that "
+                "route returns its results directly and leaves the sink "
+                "untouched, so there is nothing in it to merge. Merge the "
+                "returned results with TopK.merge(parts, k, rank_col=...) "
+                "instead -- which takes bare arrays and so cannot check the "
+                "similarity or the penalty they were scored under; keep that "
+                "provenance yourself.")
+        return TopK.merge(parts, k, rank_col=cols.pop())
 
 
 

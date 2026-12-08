@@ -496,6 +496,7 @@ optimize_pair_grain(Tag d, Grain grain, const Conformer& a, const Conformer& b,
             best_sel = s_ab;
             best.s_ab = s_ab;
             best.best_start = n;
+            best.started = true;
             have_start = true;
             float q_conj[4] = {q_start[0], -q_start[1], -q_start[2],
                                -q_start[3]};

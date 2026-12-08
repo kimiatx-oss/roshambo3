@@ -36,6 +36,7 @@ from __future__ import annotations
 import hashlib
 import math
 import threading
+import warnings
 from typing import Optional, Protocol, runtime_checkable
 
 import numpy as np
@@ -55,6 +56,14 @@ _COORD_SCALE = 0.77687365
 #: would pass it is refused rather than rounded to infinity (CUDA's field is
 #: half precision; the CPU falls back to float32 instead).
 HALF_FIELD_LIMIT = 32752.0
+
+#: The same bound for the float32 field the CPU searches. Far looser: nothing
+#: there overflows until ~3e38. What it protects is the meaning of a score. Past
+#: this the penalty swamps the overlap by many orders of magnitude, every row is
+#: a huge negative number whose digits say nothing, and a ratio can round to a
+#: value a marker was once confused with. No wall anyone would calibrate is
+#: within a factor of a thousand of it (a hinge-wall clash is a few hundred).
+FLOAT_FIELD_LIMIT = 1.0e9
 
 #: Field spacings the engine uses across library buckets
 #: (``engine.config.FIELD_SPACING_BY_WIDTH``); sizes the lattice cache.
@@ -857,8 +866,31 @@ class PenaltySpec:
         the same number of queries in a different order (or a different set)
         would put every wall in the wrong place with no other symptom. A spec
         built by :meth:`per_query` remembers the frames it was built from; one
-        built from a bare list of fields can only be checked by count."""
+        built from a bare list of fields can only be checked by count.
+
+        A spec with ONE field serves every query as a statement about each
+        query's PREPARED frame, which is right for a wall written in prepared
+        coordinates (one query, or queries sharing a frame) and wrong for a
+        receptor in the input frame, where it is a different wall in every
+        query's frame and all but one are misplaced with no other symptom. That
+        is a legitimate use in the first case, so it is not refused; when the
+        queries record differing frames it is WARNED about, because that is
+        exactly where the second mistake is made. Queries that record no frames
+        cannot be judged."""
         if self.fields is None:
+            frames = getattr(queries, "frames", None)
+            if frames is not None and len(frames) > 1:
+                first = np.asarray(frames[0])
+                if any(not np.array_equal(np.asarray(f), first)
+                       for f in frames[1:]):
+                    warnings.warn(
+                        "this penalty spec holds ONE field, but the queries "
+                        "were prepared in different frames: unless that field "
+                        "is written in prepared coordinates it is a different "
+                        "wall in each of them and all but one are misplaced. "
+                        "For a receptor in the input frame build the spec per "
+                        "query with PenaltySpec.for_receptor",
+                        UserWarning, stacklevel=2)
             return
         n = int(queries.coords.shape[0])
         if len(self.fields) != n:
@@ -911,6 +943,13 @@ class PenaltySpec:
                     f"({lat.peak:.4g} reduced units) is {self.mu * lat.peak:.4g}"
                     f", beyond {HALF_FIELD_LIMIT:g}. Lower mu or the producer's "
                     f"weight")
+            if self.mu * lat.peak > FLOAT_FIELD_LIMIT:
+                raise ValueError(
+                    f"penalty weight too large: mu = {self.mu:g} times the "
+                    f"lattice's largest node ({lat.peak:.4g} reduced units) is "
+                    f"{self.mu * lat.peak:.4g}, beyond {FLOAT_FIELD_LIMIT:g}, "
+                    f"where the penalty swamps the overlap and scores stop "
+                    f"meaning anything. Lower mu or the producer's weight")
             rows.append((lat.origin, lat.spacing, lat.values, lat.gradients,
                          self.mu, lat.digest))
         return rows
