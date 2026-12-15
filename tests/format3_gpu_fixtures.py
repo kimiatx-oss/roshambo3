@@ -29,39 +29,6 @@ class PreparedGPUFixture:
 @pytest.fixture(scope="module", params=[False, True], ids=["shape", "color"])
 def prepared_gpu_corpus(tmp_path_factory, request):
     color = request.param
-    if isinstance(color, str):
-        from pathlib import Path
-        import os
-        from roshambo3.format.r3g.reader import open_corpus, verify
-        from roshambo3.format.r3g.descriptor import generator_from_descriptor
-        from roshambo3.paths import corpora_root
-        if color == 'rebuilt-smoke':
-            variable, default = 'ROSHAMBO3_FORMAT3_D0', 'D0-SMOKE-2K'
-        elif color == 'rebuilt-pur2':
-            variable, default = 'ROSHAMBO3_FORMAT3_PUR2', 'dudez-PUR2-color'
-        else:
-            raise ValueError(color)
-        root = Path(os.environ.get(variable, str(corpora_root() / 'format3' / default)))
-        assert (root / 'corpus.json').exists(), f'original-input rebuild required: {root}'
-        verify(str(root), 'scan')
-        corpus = open_corpus(str(root))
-        rows = read_corpus(corpus.root)
-        generator = generator_from_descriptor(corpus.color) if corpus.has_color else None
-        gids = np.array([10, 900], np.int64)
-        coords, colors = [], []
-        catalog = Catalog(corpus)
-        for gid in gids:
-            group_i, local = catalog._split(np.asarray([gid]))
-            group, row = rows.groups[int(group_i[0])], int(local[0])
-            nr = int(group.n_real[row])
-            coords.append(group.merged[row, :, :nr].T.astype(np.float32) / 256)
-            types = np.repeat(np.arange(1, group.counts.shape[1]), group.counts[row, 1:])
-            colors.append((group.merged[row, :, nr:nr + len(types)].T.astype(np.float32) / 256,
-                           types.astype(np.int32)))
-        queries = from_arrays(coords, ['original-10', 'original-900'],
-                              color_generator=generator, color=colors if generator else None)
-        return PreparedGPUFixture(corpus, generator, rows, queries,
-                                  canonical_ids(rows.mol_id, rows.conf_idx))
     root = tmp_path_factory.mktemp("gpu-prepared")
     generator = PharmacophoreGenerator() if color else None
     smiles = ["CCO", "CCCN", "c1ccccc1O", "CC(=O)O", "CCOC", "CCNCC"]
