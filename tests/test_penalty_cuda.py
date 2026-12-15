@@ -81,6 +81,10 @@ def _xyz(anchor):
 
 
 def _devices():
+    # Runs at import, in the parametrize decorator, before the module's skipif
+    # marks apply: a build without the CUDA extension must collect, not raise.
+    if not cuda.available():
+        return []
     n = cuda.extension().device_count()
     return list(range(min(n, 2)))
 
