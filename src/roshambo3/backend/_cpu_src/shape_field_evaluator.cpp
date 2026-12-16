@@ -453,11 +453,6 @@ public:
         if (std::string(metadata_.storage_fallback) != "none")
             out.storage += std::string("; requested FP16 fallback=") +
                            metadata_.storage_fallback;
-        if (penalty_term_)
-            out.reduction += "; penalty lattice merged into the query field, "
-                             "sha256 " +
-                             penalty_term_->digest +
-                             ", mu=" + std::to_string(penalty_term_->mu);
 #if defined(__aarch64__) && R3_FIELD_NEON_POLICY == 1
         if (arm_ == FieldArm::Pipelined &&
             metadata_.storage_fallback == std::string("none")) {
@@ -514,6 +509,13 @@ public:
 #endif
         }
 #endif
+        // Last, so no arm- or policy-specific branch above can replace the
+        // reduction string and drop the penalty's identity from the stamp.
+        if (penalty_term_)
+            out.reduction += "; penalty lattice merged into the query field, "
+                             "sha256 " +
+                             penalty_term_->digest +
+                             ", mu=" + std::to_string(penalty_term_->mu);
         return out;
     }
 

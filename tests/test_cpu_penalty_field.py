@@ -428,23 +428,25 @@ def test_at_mixing_one_the_penalty_cannot_change_the_color_search(anchor, grain)
     assert not np.array_equal(free[:, 3], walled[:, 3])
 
 
-def test_the_combo_no_penalty_path_is_the_baseline_bit_for_bit(anchor):
+@pytest.mark.parametrize("grain", [0, 11, 16])
+def test_the_combo_no_penalty_path_is_the_baseline_bit_for_bit(anchor, grain):
     data = _combo_data(anchor)
-    base = _combo_score(data, None, 0.5, 11)
-    zero = _combo_score(data, PenaltySpec(_wall(), 0.0), 0.5, 11)
+    base = _combo_score(data, None, 0.5, grain)
+    zero = _combo_score(data, PenaltySpec(_wall(), 0.0), 0.5, grain)
     assert np.array_equal(base, zero)
     assert not base[:, PENALTY_OVERLAP].any()
 
 
-def test_the_combo_search_follows_the_penalty(anchor):
+@pytest.mark.parametrize("grain", [0, 11, 16])
+def test_the_combo_search_follows_the_penalty(anchor, grain):
     """The mode-3 objective includes the shape channel, so the merged field
     steers it: at mixing 0.5 a heavy penalty lowers the penalty at the reported
     poses relative to the unpenalized search's poses."""
     mu = 16.0
     data = _combo_data(anchor)
     spec = PenaltySpec(_wall(), mu)
-    free = _combo_score(data, None, 0.5, 11)
-    walled = _combo_score(data, spec, 0.5, 11)
+    free = _combo_score(data, None, 0.5, grain)
+    walled = _combo_score(data, spec, 0.5, grain)
     qry, lib = _xyz(anchor)
     lattices = [spec.lattice(data["query_coords"][q], int(data["query_n_atoms"][q]),
                              SPACING) for q in range(2)]
