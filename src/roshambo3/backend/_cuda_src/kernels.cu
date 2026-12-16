@@ -1351,6 +1351,22 @@ __device__ __forceinline__ void apply_update(float * q, float * t, float * g,
     t[0] += dt[0]; t[1] += dt[1]; t[2] += dt[2];
 }
 
+// A similarity's denominator, den = wa*A + wb*B + wc*C. The shipped Tanimoto
+// keeps its literal expression: the general form is a different FMA
+// contraction and would make a declared numerics change out of a default-path
+// refactor. See roshambo3.similarity.
+__device__ __forceinline__ float r3_sim_den(float wa, float wb, float wc,
+                                            float a, float b, float c){
+    const bool is_tanimoto = (wa == 1.0f && wb == 1.0f && wc == -1.0f);
+    return is_tanimoto ? (a + b - c) : (wa*a + wb*b + wc*c);
+}
+
+__device__ __forceinline__ float r3_sim_ratio(float wa, float wb, float wc,
+                                              float c, float a, float b){
+    const float den = r3_sim_den(wa, wb, wc, a, b, c);
+    return (den > 0.0f) ? c / den : 0.0f;
+}
+
 // Per-channel gradient weights used to mix the shape and color gradients.
 //
 // The reported score is a blend of two Tanimotos, so the gradient of that
@@ -1368,7 +1384,9 @@ __device__ __forceinline__ void apply_update(float * q, float * t, float * g,
 // disturb the relative weighting of the two channels: dT/dV scales as 1/V and
 // the gradient scales as V.
 __device__ void combo_gradient_weights(const float * va, const float * vb, const float * v,
-                                       bool legacy, float * w_shape, float * w_color){
+                                       bool legacy, float * w_shape, float * w_color,
+                                       float sim_wa = 1.0f, float sim_wb = 1.0f,
+                                       float sim_wc = -1.0f){
 
     if (legacy){
         *w_shape = 1.0f;
@@ -1379,13 +1397,35 @@ __device__ void combo_gradient_weights(const float * va, const float * vb, const
     float sum       = va[0] + vb[0];
     float sum_color = va[1] + vb[1];
 
-    float den = sum - v[0];
-    float r   = (den > 0.0f) ? sum/den : 0.0f;
-    *w_shape  = r*r;
+    // These are RESIDUAL weights: get_gradient already divided each channel by
+    // its own S_AA + S_BB, so what is left to apply is dT/dC times that sum.
+    // For the Tanimoto, dT/dC = sum/den^2, so the residual is (sum/den)^2 --
+    // the literal form below, kept exactly so the shipped path does not move.
+    //
+    // In general dT/dC = (wa*A + wb*B)/den^2, so the residual is
+    // (wa*A + wb*B)*sum/den^2. For ANY Tversky, whose wc is zero, the
+    // numerator IS the denominator and that collapses to sum/den -- a
+    // different shape from the Tanimoto's square, not the same expression with
+    // other coefficients.
+    const bool sim_default = (sim_wa == 1.0f && sim_wb == 1.0f && sim_wc == -1.0f);
 
-    float den_color = sum_color - v[1];
-    float rc = (den_color > 0.0f) ? sum_color/den_color : 0.0f;
-    *w_color = rc*rc;
+    if (sim_default){
+        float den = sum - v[0];
+        float r   = (den > 0.0f) ? sum/den : 0.0f;
+        *w_shape  = r*r;
+
+        float den_color = sum_color - v[1];
+        float rc = (den_color > 0.0f) ? sum_color/den_color : 0.0f;
+        *w_color = rc*rc;
+    } else {
+        const float num_s = sim_wa*va[0] + sim_wb*vb[0];
+        const float den_s = num_s + sim_wc*v[0];
+        *w_shape = (den_s > 0.0f) ? (num_s*sum)/(den_s*den_s) : 0.0f;
+
+        const float num_c = sim_wa*va[1] + sim_wb*vb[1];
+        const float den_c = num_c + sim_wc*v[1];
+        *w_color = (den_c > 0.0f) ? (num_c*sum_color)/(den_c*den_c) : 0.0f;
+    }
 }
 
 // Optimize the overlap of a single (molA, molB) pair for ONE start mode and
@@ -1498,7 +1538,15 @@ __device__ void optimize_one(const EltA * molA, const TypeA * molA_type, int mol
                              const int * qcs = nullptr, const int * qce = nullptr,
                              int color_placement = COLOR_PLACEMENT_IN_GRADIENT,
                              float * start_objective = nullptr,
-                             int * winning_start = nullptr, int start_index = 0){
+                             int * winning_start = nullptr, int start_index = 0,
+                             // Similarity coefficients: den = wa*A + wb*B + wc*C.
+                             // Defaults are the Tanimoto (1, 1, -1), and the
+                             // default path keeps its LITERAL expression -- the
+                             // general form is a different FMA contraction, and
+                             // NUMERICS_POLICY section 2 makes that a declared
+                             // change. See roshambo3.similarity.
+                             float sim_wa = 1.0f, float sim_wb = 1.0f,
+                             float sim_wc = -1.0f){
 
     float q[4] = {1.0,0.0,0.0,0.0}; // initial q
     float t[3] = {0.0,0.0,0.0}; // initial t
@@ -1555,7 +1603,14 @@ __device__ void optimize_one(const EltA * molA, const TypeA * molA_type, int mol
             const int pref[ROSHAMBO3_PROBE_NPREFIX] = {0,1,2,3,5,10};
             #pragma unroll
             for(int j=0;j<ROSHAMBO3_PROBE_NPREFIX;++j){
-                if (k == pref[j]) probe_out[j] = vs[0] / (va[0]+vb[0]-vs[0]);
+                // The same ratio the final slot below reports. The tap used to
+                // hard-code the Tanimoto, so under a Tversky a probe row mixed
+                // the two. r3_sim_ratio's Tanimoto branch is the identical
+                // (a + b) - c and c/den, plus a den > 0 guard the old
+                // expression lacked, so a consistent input is unchanged.
+                if (k == pref[j])
+                    probe_out[j] = r3_sim_ratio(sim_wa, sim_wb, sim_wc,
+                                                vs[0], va[0], vb[0]);
             }
         }
 
@@ -1582,7 +1637,9 @@ __device__ void optimize_one(const EltA * molA, const TypeA * molA_type, int mol
             // the converged pose was not a stationary point of the
             // reported score.
             float w_shape, w_color;
-            combo_gradient_weights(va, vb, vs, legacy_combo_gradient, &w_shape, &w_color);
+            combo_gradient_weights(va, vb, vs, legacy_combo_gradient,
+                                   &w_shape, &w_color,
+                                   sim_wa, sim_wb, sim_wc);
 
             float a_shape = (1-mixing_param)*w_shape;
             float a_color = mixing_param*w_color;
@@ -1641,15 +1698,17 @@ __device__ void optimize_one(const EltA * molA, const TypeA * molA_type, int mol
     // not evidence of a perfect match.
 
     // shape
-    const float den_s = va[0] + vb[0] - vs[0];
+    const bool sim_default = (sim_wa == 1.0f && sim_wb == 1.0f && sim_wc == -1.0f);
+    const float den_s = sim_default
+                            ? (va[0] + vb[0] - vs[0])
+                            : (sim_wa*va[0] + sim_wb*vb[0] + sim_wc*vs[0]);
     const float ts = (den_s > 0.0f) ? vs[0] / den_s : 0.0f;
 
     // color
     float tc = 0.0;
 
     if(optim_color){
-        const float den_c = va[1] + vb[1] - vs[1];
-        tc = (den_c > 0.0f) ? vs[1] / den_c : 0.0f;
+        tc = r3_sim_ratio(sim_wa, sim_wb, sim_wc, vs[1], va[1], vb[1]);
     }
 
     // we use the mixing param to weight the tanimotos
@@ -1679,10 +1738,30 @@ __device__ void optimize_one(const EltA * molA, const TypeA * molA_type, int mol
     //
     // Checked, not asserted: mode 2's
     // shape Tanimoto is bit-identical to a shape-only screen's over the panel.
-    // Slot 0 holds the winning `total`, slot 1 the winning `ts`, so the
-    // incumbent to beat is read from whichever slot the criterion is.
-    const float sel  = color_in_loop ? total : ts;
-    const float best = color_in_loop ? scores_register[0] : scores_register[1];
+    //
+    // The SHAPE criterion is the raw overlap, not the Tanimoto computed from
+    // it (NUMERICS_POLICY section 4i). `va[0] + vb[0]` is fixed for the pair --
+    // self-overlaps do not move under the pose -- so `ts` is strictly
+    // increasing in `vs[0]` across this pair's starts and the two orderings are
+    // the same function. Comparing the overlap does not push each candidate
+    // through a divide first, which is what let two starts resolve a float32
+    // near-tie differently here than on the field path, which has always
+    // compared its raw accumulator. Mode 3 is unchanged: the combination is not
+    // monotone in a single channel's overlap, so the argument does not reach
+    // it.
+    //
+    // Slot 0 holds the winning `total` for mode 3; slot 3 holds the winning
+    // raw overlap, which is the shape criterion. Slot 3 is deliberately NOT
+    // scaled by the prefactor until after the start loop: that multiply, though
+    // monotone, is not injective in float32 and would merge adjacent overlaps
+    // into ties the raw values do not have -- which the field and Metal paths,
+    // comparing their raw accumulators, never see.
+    //
+    // `start_objective` consequently reports the raw reduced overlap here, the
+    // same quantity and the same units the field path writes (`acc[7]`), so a
+    // caller reading it does not have to know which pose search produced it.
+    const float sel  = color_in_loop ? total : vs[0];
+    const float best = color_in_loop ? scores_register[0] : scores_register[3];
     if constexpr (RECORD) {
         if (start_objective) *start_objective = sel;
     }
@@ -1700,7 +1779,14 @@ __device__ void optimize_one(const EltA * molA, const TypeA * molA_type, int mol
         scores_register[0] = total; // combination tanimoto of shape and color
         scores_register[1] = ts; // shape tanimoto
         scores_register[2] = tc; // color tanimoto
-        scores_register[3] = ROSHAMBO3_SHAPE_PREFACTOR*vs[0]; // volume shape
+        // RAW during selection -- the prefactor is applied once after the
+        // start loop (see the launcher). Scaling here would make the
+        // incumbent a rounded product, and multiplying by a constant is
+        // monotone but NOT injective in float32: it merges adjacent overlaps
+        // into ties the raw values do not have, which is the opposite of what
+        // section 4i is for. The value finally written is identical either
+        // way, because it is the same single multiply on the same winner.
+        scores_register[3] = vs[0];                           // volume shape
         scores_register[4] = ROSHAMBO3_COLOR_PREFACTOR*vs[1]; // volumes color
         scores_register[5] = ROSHAMBO3_SHAPE_PREFACTOR*va[0]; // self a
         scores_register[6] = ROSHAMBO3_SHAPE_PREFACTOR*vb[0]; // self b
@@ -1986,9 +2072,12 @@ __global__ void optimize_pairs_analytic_kernel(
         bool legacy_combo_gradient,
         const float * va_all /* [n_q,2] */, const float * vb_all /* [n_t,2] */,
         float cut2, int color_placement,
-        int * winning_starts, float * start_objectives){
+        int * winning_starts, float * start_objectives,
+        // Similarity coefficients (roshambo3.similarity): den = wa*A + wb*B + wc*C.
+        // Tanimoto (1,1,-1) is the default and keeps its literal expression.
+        float sim_wa = 1.0f, float sim_wb = 1.0f, float sim_wc = -1.0f){
 
-    const int DV = 20;
+    const int DV = R3_N_SCORE_COLUMNS;
 
     int wi     = blockIdx.x;
     int qrow   = wi_qrow[wi];
@@ -2065,8 +2154,8 @@ __global__ void optimize_pairs_analytic_kernel(
 
     int N_starts = start_mode_n[start_mode];
 
-    float scores_register[20];
-    for(int j=0;j<20;++j) scores_register[j]=0.0f;
+    float scores_register[DV];
+    for(int j=0;j<DV;++j) scores_register[j]=0.0f;
 
     int  row    = tstart + threadIdx.x;
     bool active = (threadIdx.x < tcount);
@@ -2206,12 +2295,18 @@ __global__ void optimize_pairs_analytic_kernel(
                          scores_register, cut2, molB16, /*probe_out=*/nullptr,
                          qcs, qce, color_placement,
                          start_objectives ? &start_objectives[(size_t)row*N_starts+n] : nullptr,
-                         winning_starts ? &winning_starts[row] : nullptr, n);
+                         winning_starts ? &winning_starts[row] : nullptr, n,
+                         sim_wa, sim_wb, sim_wc);
         }
         __syncthreads();
     }
 
     if (active){
+        // Slot 3 held the RAW winning overlap so the cross-start comparison
+        // never went through a rounding step (section 4i). It becomes a volume
+        // here, once, which is the same single multiply the per-start store
+        // used to do -- identical bits, applied to the same winner.
+        scores_register[3] *= ROSHAMBO3_SHAPE_PREFACTOR;
         for(int j=0;j<DV;++j) scores[(size_t)row*DV+j] = scores_register[j];
     }
 }
@@ -2287,6 +2382,8 @@ void optimize_pairs_analytic(
         const float * rmat, const float * pmat, int N_features,
         float * scores, bool optim_color, float lr_q, float lr_t, int nsteps, float mixing_param,
         int start_mode, int device_id, bool legacy_combo_gradient,
+        // Similarity coefficients; see roshambo3.similarity.
+        float sim_wa, float sim_wb, float sim_wc,
         const float * va_all, const float * vb_all,
         int tile_mode, bool qvec, int stage_w, bool stage_i16, bool xhoist, float cut2,
         bool now, bool stage_p3, int opt_mode, int color_loop, int color_placement,
@@ -2391,7 +2488,7 @@ void optimize_pairs_analytic(
                 rmat, pmat, N_features,                                                  \
                 scores, optim_color, lr_q, lr_t, nsteps, mixing_param, start_mode,       \
                 legacy_combo_gradient, va_all, vb_all, cut2, color_placement,             \
-                winning_starts, start_objectives);                                     \
+                winning_starts, start_objectives, sim_wa, sim_wb, sim_wc);               \
             };                                                                           \
             if (winning_starts || start_objectives) launch_metadata_(std::true_type{}); \
             else launch_metadata_(std::false_type{});                                   \
@@ -2815,6 +2912,42 @@ void numerics_sample_field_gpu(QueryField field, const float* points,
     CUDA_CHECK_ERROR(cudaGetLastError());
 }
 
+// The penalty lattice alone, sampled in SOFTWARE: trilinear on its raw float32
+// nodes, exactly zero outside the node box. `g.tex` holds a device pointer to
+// the float4 [W/PREF, d/du (W/PREF)] nodes (not a texture object), so the
+// reported penalty is the lattice's own trilinear interpolant to fp32 rounding,
+// the same definition the CPU evaluates (backend/_cpu_src/field.hpp,
+// sample_field) -- not the hardware filter's 8-bit fractional weights, and not
+// a border-mode skirt one cell beyond the box. Only the exact rescore at the
+// winner uses it; the search samples the merged half4 texture.
+__device__ __forceinline__ float sample_penalty_value(const QueryField g,
+                                                       float x, float y, float z){
+    const float4 * nodes = (const float4 *)g.tex;
+    const float tx = (x - g.ox) * g.inv_hs;
+    const float ty = (y - g.oy) * g.inv_hs;
+    const float tz = (z - g.oz) * g.inv_hs;
+    const int ix = (int)floorf(tx), iy = (int)floorf(ty), iz = (int)floorf(tz);
+    if (ix < 0 || iy < 0 || iz < 0 || ix >= g.nx || iy >= g.ny || iz >= g.nz)
+        return 0.0f;
+    const float fx = tx - (float)ix, fy = ty - (float)iy, fz = tz - (float)iz;
+    const long NX = (long)g.nx + 1, NY = (long)g.ny + 1;
+    float acc = 0.0f;
+    #pragma unroll
+    for (int dz = 0; dz < 2; ++dz){
+        const float wz = dz ? fz : (1.0f - fz);
+        #pragma unroll
+        for (int dy = 0; dy < 2; ++dy){
+            const float wy = dy ? fy : (1.0f - fy);
+            #pragma unroll
+            for (int dx = 0; dx < 2; ++dx){
+                const float w = wz*wy*(dx ? fx : (1.0f - fx));
+                acc += w * __ldg(&nodes[((long)(iz+dz)*NY + (iy+dy))*NX + (ix+dx)].x);
+            }
+        }
+    }
+    return acc;
+}
+
 // The exact two-phase accumulator arm needs the overlap before it
 // can form dT/dV, but deliberately does not consume the gradient components on
 // that pass.  Keep the value-only spelling separate so ptxas can drop the three
@@ -2856,9 +2989,22 @@ __device__ __forceinline__ float sample_field_value(const QueryField g,
 // second copy of the Laplacian prefilter is exactly the drift
 // doc/NUMERICS_POLICY.md exists to prevent, and the shape channel's bit-identity
 // against a shape-only screen is what would catch a copy that drifted.
-template<bool UNIT_FAC>
+//
+// PENALIZED = true merges a penalty lattice into the field (doc/PENALTY_FIELD.md):
+// the node values are the query's field minus `pen_mu` times the penalty's node
+// at the same lattice position, subtracted in fp32 BEFORE the half rounding so
+// the merge costs no second rounding. `pen` holds the penalty lattice's nodes,
+// float4 [W/PREF, d/du (W/PREF)] in the reduced frame, in ITS geometry `GP`;
+// (pox, poy, poz) is that lattice's origin node in this (merged) lattice. The
+// default (false) instantiations never read the extra arguments, and their
+// arithmetic is the expressions that shipped.
+template<bool UNIT_FAC, bool PENALIZED = false>
 __global__ void field_fill_kernel(const float * __restrict__ molA, int i0, int i1, int NmolA,
-                                 FieldGeometry G, float fac, __half * __restrict__ out){
+                                 FieldGeometry G, float fac, __half * __restrict__ out,
+                                 const float4 * __restrict__ pen = nullptr,
+                                 FieldGeometry GP = FieldGeometry(),
+                                 int pox = 0, int poy = 0, int poz = 0,
+                                 float pen_mu = 0.0f){
     long idx = blockIdx.x * (long)blockDim.x + threadIdx.x;
     const long NX = G.nx + 1, NY = G.ny + 1, NZ = G.nz + 1;
     const long nn = NX*NY*NZ;
@@ -2896,10 +3042,21 @@ __global__ void field_fill_kernel(const float * __restrict__ molA, int i0, int i
         l0 += cl*dx; l1 += cl*dy; l2 += cl*dz;
     }
     const float c = G.hs*G.hs/12.0f;
-    out[idx*4+0] = __float2half(F  - c*Lp);
-    out[idx*4+1] = __float2half(g0 - c*l0);
-    out[idx*4+2] = __float2half(g1 - c*l1);
-    out[idx*4+3] = __float2half(g2 - c*l2);
+    float o0 = F  - c*Lp;
+    float o1 = g0 - c*l0;
+    float o2 = g1 - c*l1;
+    float o3 = g2 - c*l2;
+    if constexpr (PENALIZED){
+        const int px = ix - pox, py = iy - poy, pz = iz - poz;
+        if (px >= 0 && py >= 0 && pz >= 0 && px <= GP.nx && py <= GP.ny && pz <= GP.nz){
+            const float4 p = pen[((long)pz*(GP.ny+1) + py)*(GP.nx+1) + px];
+            o0 -= pen_mu*p.x; o1 -= pen_mu*p.y; o2 -= pen_mu*p.z; o3 -= pen_mu*p.w;
+        }
+    }
+    out[idx*4+0] = __float2half(o0);
+    out[idx*4+1] = __float2half(o1);
+    out[idx*4+2] = __float2half(o2);
+    out[idx*4+3] = __float2half(o3);
 }
 
 FieldGeometry plan_field_lattice_range(const float * molA_host, int i0, int i1,
@@ -2955,6 +3112,54 @@ void build_query_color_field(const float * molA_dev, int i0, int i1, int NmolA,
     const long nb = (nn + nt - 1)/nt;
     field_fill_kernel<false><<<(int)nb, nt>>>(molA_dev, i0, i1, NmolA, G, fac,
                                               (__half*)out_nodes_dev);
+    CUDA_CHECK_ERROR(cudaPeekAtLastError());
+}
+
+// The merged lattice for a penalized query: the PENALTY lattice is the master
+// grid, so the merged lattice has its node positions, extended by whole cells
+// to cover the query's own padded box (the query field must not be truncated).
+// Same arithmetic as the CPU's build_penalized_shape_field_grid -- one
+// definition of the merged geometry across backends. `pen` is the penalty
+// lattice in the reduced frame (origin, spacing, cell counts). Returns the
+// merged geometry and writes the penalty origin's node index in it to `off`.
+FieldGeometry plan_field_lattice_penalized(const FieldGeometry & box,
+                                           const FieldGeometry & pen, int off[3]){
+    const double hs = (double)box.hs;
+    const double box_o[3] = {(double)box.ox, (double)box.oy, (double)box.oz};
+    const double pen_o[3] = {(double)pen.ox, (double)pen.oy, (double)pen.oz};
+    const int    box_n[3] = {box.nx, box.ny, box.nz};
+    const int    pen_n[3] = {pen.nx, pen.ny, pen.nz};
+    int cells[3]; double origin[3];
+    for (int a = 0; a < 3; ++a){
+        const double box_hi = box_o[a] + (double)box_n[a]*hs;
+        const double pen_hi = pen_o[a] + (double)pen_n[a]*hs;
+        const double below = (pen_o[a] - box_o[a])/hs;
+        const double above = (box_hi - pen_hi)/hs;
+        // A 1e-6 cell slack keeps float rounding in the box edge from adding a
+        // whole spurious cell.
+        off[a] = below > 1e-6 ? (int)ceil(below - 1e-6) : 0;
+        const int add_hi = above > 1e-6 ? (int)ceil(above - 1e-6) : 0;
+        cells[a] = off[a] + pen_n[a] + add_hi;
+        origin[a] = pen_o[a] - (double)off[a]*hs;
+    }
+    FieldGeometry G;
+    G.hs = box.hs;
+    G.ox = (float)origin[0]; G.oy = (float)origin[1]; G.oz = (float)origin[2];
+    G.nx = cells[0]; G.ny = cells[1]; G.nz = cells[2];
+    return G;
+}
+
+void build_query_field_penalized(const float * molA_dev, int n_real, int NmolA,
+                                 FieldGeometry G, const float4 * pen_nodes_dev,
+                                 FieldGeometry GP, const int off[3], float mu,
+                                 void * out_nodes_dev, int device_id){
+    cudaSetDevice(device_id);
+    const long nn = (long)(G.nx+1)*(G.ny+1)*(G.nz+1);
+    const int  nt = 256;
+    const long nb = (nn + nt - 1)/nt;
+    field_fill_kernel<true, true><<<(int)nb, nt>>>(molA_dev, 0, n_real, NmolA, G, 1.0f,
+                                                   (__half*)out_nodes_dev, pen_nodes_dev,
+                                                   GP, off[0], off[1], off[2], mu);
     CUDA_CHECK_ERROR(cudaPeekAtLastError());
 }
 
@@ -3938,7 +4143,7 @@ template<int WA, int UPD, int TILEB, int STAGEW, int TIER = 0, int APL = 0,
          int MINB = 4, UpdateRule OPT = UpdateRule::AdagradExp, int S = 1,
          int COLOR = 0, int CTIER = 1, int ILV = 0, int CSTAGE = 0,
          int QCTIER = 0, bool BALLOT = false, typename EltB = float,
-         bool METADATA = false>
+         bool METADATA = false, bool PEN = false>
 __global__ __launch_bounds__(COMBO_NTHREADS, MINB) void optimize_pairs_field_kernel(
         const float * molAs_global, const int * molA_num_atoms_global, int NmolA,
         const EltB * molBs,         const r3_counts_t * molB_counts,   int NmolB,
@@ -3953,7 +4158,16 @@ __global__ __launch_bounds__(COMBO_NTHREADS, MINB) void optimize_pairs_field_ker
         float mixing_param, bool legacy_combo_gradient,
         const QueryField * __restrict__ color_grids, int query_stage_width,
         int shape_stage_width, int * winning_starts = nullptr,
-        float * start_objectives = nullptr){
+        float * start_objectives = nullptr,
+        // Similarity coefficients (roshambo3.similarity): den = wa*A + wb*B + wc*C.
+        // Tanimoto (1,1,-1) is the default and keeps its literal expression.
+        float sim_wa = 1.0f, float sim_wb = 1.0f, float sim_wc = -1.0f,
+        // PEN only (doc/PENALTY_FIELD.md): the penalty lattices, one per query and
+        // in their own geometry, and the weight. The SEARCH needs neither -- the
+        // penalty is already merged into `grids` -- these are for the exact,
+        // reported overlap at the winner. Never read when PEN is false.
+        const QueryField * __restrict__ pen_grids = nullptr, float pen_mu = 0.0f){
+
 
     // The field kernel carries the two SHIPPING update rules and no more.
     // Adam, QN2 and BFGS each need per-pose auxiliary state -- 8, 12 and 33
@@ -3967,7 +4181,7 @@ __global__ __launch_bounds__(COMBO_NTHREADS, MINB) void optimize_pairs_field_ker
                   "the field kernel is instantiated for update rules 0 "
                   "(AdagradQAdd) and 1 (AdagradExp) only");
 
-    const int DV = 20;
+    const int DV = R3_N_SCORE_COLUMNS;
     // How many Adagrad component bodies THIS lane runs per step.
     constexpr int NBODY = (UPD == 0) ? 7 : ((7 + WA - 1)/WA);
 
@@ -4372,7 +4586,8 @@ __global__ __launch_bounds__(COMBO_NTHREADS, MINB) void optimize_pairs_field_ker
                     const float vb2_[2] = {vb0, vb1};
                     float ws_, wc_;
                     combo_gradient_weights(va2_, vb2_, seed_ov,
-                                           legacy_combo_gradient, &ws_, &wc_);
+                                           legacy_combo_gradient, &ws_, &wc_,
+                                           sim_wa, sim_wb, sim_wc);
                     stale_a_shape = (1.0f - mixing_param)*ws_;
                     stale_a_color = mixing_param*wc_;
                     #pragma unroll
@@ -4399,10 +4614,10 @@ __global__ __launch_bounds__(COMBO_NTHREADS, MINB) void optimize_pairs_field_ker
                     // start is the best combination. Mode 2 (COLOR == 1) selects
                     // on shape, below, and each is the criterion its own
                     // objective names.
-                    const float den_s = sum_s - ov[0];
-                    const float den_c = (va1 + vb1) - ov[1];
-                    const float ts_f  = (den_s > 0.0f) ? ov[0]/den_s : 0.0f;
-                    const float tc_f  = (den_c > 0.0f) ? ov[1]/den_c : 0.0f;
+                    const float ts_f = r3_sim_ratio(sim_wa, sim_wb, sim_wc,
+                                                    ov[0], va0, vb0);
+                    const float tc_f = r3_sim_ratio(sim_wa, sim_wb, sim_wc,
+                                                    ov[1], va1, vb1);
                     const float sel   = (1.0f - mixing_param)*ts_f + mixing_param*tc_f;
                     if constexpr (METADATA) {
                         if (ai == 0 && start_objectives)
@@ -4449,7 +4664,8 @@ __global__ __launch_bounds__(COMBO_NTHREADS, MINB) void optimize_pairs_field_ker
                 const float vb2[2] = {vb0, vb1};
                 float w_shape, w_color;
                 combo_gradient_weights(va2, vb2, ov, legacy_combo_gradient,
-                                       &w_shape, &w_color);
+                                       &w_shape, &w_color,
+                                       sim_wa, sim_wb, sim_wc);
                 const float a_shape = (1.0f - mixing_param)*w_shape;
                 const float a_color = mixing_param*w_color;
                 if constexpr (ACCUM_MODE == 0){
@@ -4664,7 +4880,10 @@ __global__ __launch_bounds__(COMBO_NTHREADS, MINB) void optimize_pairs_field_ker
     // dense capture can rank survivors; it is never labeled or returned as an
     // exact score.  The pose and winning-start paths above are unchanged.
     float vsum[1] = {0.0f};
+    [[maybe_unused]] float esum = 0.0f;   // PEN: sum_j W_S(x_j), reduced units
     {
+        [[maybe_unused]] QueryField pg{};
+        if constexpr (PEN) pg = pen_grids[qrow];
         float M[3][3];
         quaternion_to_rotation_matrix(bpar, M);
         scale_matrix3x3(M, ROSHAMBO3_COORD_SCALE);
@@ -4688,8 +4907,13 @@ __global__ __launch_bounds__(COMBO_NTHREADS, MINB) void optimize_pairs_field_ker
                 s += exp2f(-(dx*dx + dy*dy + dz*dz));
             }
             vsum[0] += s;
+            // The penalty lattice alone at the same posed atom: its own nodes,
+            // sampled in software (sample_penalty_value), so the merged search
+            // field is never sampled twice.
+            if constexpr (PEN) esum += sample_penalty_value(pg, bx, by, bz);
         }
         lane_group_reduce<WA>(vsum, 1, mask);
+        if constexpr (PEN) lane_group_reduce<WA>(&esum, 1, mask);
     }
 
     // ---- the color overlap at the winning pose ------------------------------
@@ -4728,15 +4952,19 @@ __global__ __launch_bounds__(COMBO_NTHREADS, MINB) void optimize_pairs_field_ker
     // hold the same `bpar` and the same `vsum`, so `ai == 0` alone would have S
     // threads writing identical bytes to one output row.
     if (ai == 0 && sgrp == 0){
-        const float vs = ROSHAMBO3_FINAL_EXACT_SHAPE ? vsum[0] : bscore;
-        const float den_s = va0 + vb0 - vs;
+        // The reported shape overlap carries the penalty: V' = V - mu * E.
+        float vs_exact = vsum[0];
+        if constexpr (PEN) vs_exact -= pen_mu*esum;
+        const float vs = ROSHAMBO3_FINAL_EXACT_SHAPE ? vs_exact : bscore;
+        const bool sim_default = (sim_wa == 1.0f && sim_wb == 1.0f && sim_wc == -1.0f);
+        const float den_s = sim_default ? (va0 + vb0 - vs)
+                                        : (sim_wa*va0 + sim_wb*vb0 + sim_wc*vs);
         const float ts = (den_s > 0.0f) ? vs/den_s : 0.0f;
         // At COLOR == 0 the three lines below are the three that shipped:
         // `total` folds to `ts`, and the color Tanimoto and volume to +0.0f.
         float tc = 0.0f, total = ts;
         if constexpr (COLOR > 0 && ROSHAMBO3_FINAL_EXACT_COLOR){
-            const float den_c = va1 + vb1 - vcsum;
-            tc    = (den_c > 0.0f) ? vcsum/den_c : 0.0f;
+            tc = r3_sim_ratio(sim_wa, sim_wb, sim_wc, vcsum, va1, vb1);
             total = (1.0f - mixing_param)*ts + mixing_param*tc;
         }
         float * o = &scores[(size_t)row*DV];
@@ -4756,6 +4984,8 @@ __global__ __launch_bounds__(COMBO_NTHREADS, MINB) void optimize_pairs_field_ker
         // The start-mode rotation is already inside bpar (see the header note),
         // so the reconstruction's second rotation is the identity.
         o[16] = 1.0f; o[17] = 0.0f; o[18] = 0.0f; o[19] = 0.0f;
+        o[R3_COL_PENALTY_OVERLAP] = 0.0f;
+        if constexpr (PEN) o[R3_COL_PENALTY_OVERLAP] = ROSHAMBO3_SHAPE_PREFACTOR*(pen_mu*esum);
     }
 }
 
@@ -4777,12 +5007,19 @@ void optimize_pairs_field(
         const int * molA_types,
         const float * rmat, const float * pmat, int N_features,
         float mixing_param, bool legacy_combo_gradient, int color_mode,
+        // Similarity coefficients; see roshambo3.similarity.
+        float sim_wa, float sim_wb, float sim_wc,
         const QueryField * color_grids,
         int lanes_per_group, int color_residency, int color_stage,
         int interleave, int stream_min_blocks_per_sm,
         int query_color_residency, int query_shape_width,
         int color_ballot, int library_shape_width,
-        int tile_mode, int * winning_starts, float * start_objectives){
+        int tile_mode, int * winning_starts, float * start_objectives,
+        // The penalty field (doc/PENALTY_FIELD.md): null for none. The lattices
+        // are `n_q` QueryFields on the device, each in its own geometry, holding
+        // float32 [W/PREF, d/du (W/PREF)] nodes; `pen_mu` weights them. The
+        // merged search field is already in `grids_dev`.
+        const QueryField * pen_grids, float pen_mu){
 
     // The start set is conjugated out of the pose on this path, and that
     // reparameterization is exact only for a signed permutation. Checked here,
@@ -4990,13 +5227,13 @@ void optimize_pairs_field(
     // what keeps a planar request a refusal by name instead of a silent run at
     // the interleaved layout -- an inert layout and a slow one look identical
     // from outside.
-    #define R3FL13TM(TB, WAV, UPD, TIER, APL, MINB, OPT, SG, CL, CT, ILVV, CST, QCT, BAL, META)     \
+    #define R3FL13TMP(TB, WAV, UPD, TIER, APL, MINB, OPT, SG, CL, CT, ILVV, CST, QCT, BAL, META, PENF) \
         do {                                                                                 \
             if (planar_ != ((TB) < 0)) break;                                                \
             if (qctier != (QCT) || ballot != (BAL)) break;                                   \
             const void * fn_ = (const void*)                                                 \
                 optimize_pairs_field_kernel<WAV, UPD, TB, COMBO_NTHREADS,                    \
-                              TIER, APL, MINB, OPT, SG, CL, CT, ILVV, CST, QCT, BAL, EltB, META>;   \
+                              TIER, APL, MINB, OPT, SG, CL, CT, ILVV, CST, QCT, BAL, EltB, META, PENF>;   \
             CUDA_CHECK_ERROR(cudaFuncSetAttribute(fn_,                                       \
                 cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sharedMemSize));           \
             CUDA_CHECK_ERROR(cudaFuncSetAttribute(fn_,                                       \
@@ -5009,7 +5246,7 @@ void optimize_pairs_field(
             r3_record_launch(nblk, (unsigned long long)sharedMemSize,                     \
                              carveout, nthreads);                                        \
             optimize_pairs_field_kernel<WAV, UPD, TB, COMBO_NTHREADS,                        \
-                          TIER, APL, MINB, OPT, SG, CL, CT, ILVV, CST, QCT, BAL, EltB, META>        \
+                          TIER, APL, MINB, OPT, SG, CL, CT, ILVV, CST, QCT, BAL, EltB, META, PENF>        \
                 <<<gridDim, blockDim, sharedMemSize>>>(                                      \
                 molAs, molA_num_atoms, NmolA,                                                \
                 molBs, molB_counts, NmolB, library_color_offset,                             \
@@ -5017,9 +5254,12 @@ void optimize_pairs_field(
                 grids_dev, scores, lr_q, lr_t, nsteps, start_mode, va_all, vb_all,           \
                 molA_types, rmat, pmat, N_features,                                          \
                 mixing_param, legacy_combo_gradient, color_grids, QWIDTH, SWIDTH, \
-                winning_starts, start_objectives);          \
+                winning_starts, start_objectives, sim_wa, sim_wb, sim_wc,     \
+                pen_grids, pen_mu);                                              \
             launched_ = true;                                                                \
         } while(0)
+    #define R3FL13TM(TB, WAV, UPD, TIER, APL, MINB, OPT, SG, CL, CT, ILVV, CST, QCT, BAL, META) \
+        R3FL13TMP(TB, WAV, UPD, TIER, APL, MINB, OPT, SG, CL, CT, ILVV, CST, QCT, BAL, META, false)
     #define R3FL13T(TB, WAV, UPD, TIER, APL, MINB, OPT, SG, CL, CT, ILVV, CST, QCT, BAL) \
         R3FL13TM(TB, WAV, UPD, TIER, APL, MINB, OPT, SG, CL, CT, ILVV, CST, QCT, BAL, false)
     // The interleaved tile.
@@ -5031,6 +5271,36 @@ void optimize_pairs_field(
     bool launched_ = false;
     const bool defaults_ = (WA == 4 && MINB_S == 4 && ctier == 1 && qctier == 0
                             && color_stage_ == 0 && ILV == 0);
+
+    // The penalty field uses its own compile-time specialization of the same
+    // default cells, exactly as the diagnostics below do: the ordinary cells
+    // never instantiate the extra texture and loop, so a screen without a
+    // penalty runs the kernels that shipped. Not combined with the diagnostics,
+    // and limited to the default cells; anything else fails by name rather than
+    // running without the penalty.
+    if (pen_grids) {
+        if (winning_starts || start_objectives)
+            throw std::invalid_argument(
+                "CUDA FIELD penalty and start metadata cannot be combined");
+        const bool common = !planar_ && WA == 4 && tier == 0 && upd == 2
+            && opt_mode == UPDATE_ADAGRAD_EXP && qctier == 0 && !ballot && ILV == 0;
+        const bool global_color = ctier == 1 && color_stage_ == 0;
+        if (common && global_color && MINB_S == 4 && S == 1 && color_mode == 0)
+            R3FL13TMP(ROSHAMBO3_BTILE, 4, 2, 0, 0, 4, UpdateRule::AdagradExp, 1, 0, 1, 0, 0, 0, false, false, true);
+        if (common && global_color && MINB_S == 4 && S == 1 && color_mode == 1)
+            R3FL13TMP(ROSHAMBO3_BTILE, 4, 2, 0, 0, 4, UpdateRule::AdagradExp, 1, 1, 1, 0, 0, 0, false, false, true);
+        if (common && global_color && MINB_S == 2 && S == 1 && color_mode == 2)
+            R3FL13TMP(ROSHAMBO3_BTILE, 4, 2, 0, 0, 2, UpdateRule::AdagradExp, 1, 2, 1, 0, 0, 0, false, false, true);
+        if (common && global_color && MINB_S == 2 && S == 4 && color_mode == 2)
+            R3FL13TMP(ROSHAMBO3_BTILE, 4, 2, 0, 0, 2, UpdateRule::AdagradExp, 4, 2, 1, 0, 0, 0, false, false, true);
+        if (common && ctier == 0 && color_stage_ == 48 && MINB_S == 2 && S == 1 && color_mode == 2)
+            R3FL13TMP(ROSHAMBO3_BTILE, 4, 2, 0, 0, 2, UpdateRule::AdagradExp, 1, 2, 0, 0, 48, 0, false, false, true);
+        if (common && ctier == 0 && color_stage_ == 48 && MINB_S == 2 && S == 4 && color_mode == 2)
+            R3FL13TMP(ROSHAMBO3_BTILE, 4, 2, 0, 0, 2, UpdateRule::AdagradExp, 4, 2, 0, 0, 48, 0, false, false, true);
+        if (!launched_) throw std::invalid_argument(
+            "CUDA FIELD penalty requires a supported default dispatch cell");
+        return;
+    }
 
     // Native search diagnostics use separate compile-time specializations.
     // The ordinary dispatch never instantiates metadata instructions. Limit
@@ -5144,6 +5414,7 @@ void optimize_pairs_field(
     #undef R3FL
     #undef R3FL13
     #undef R3FL13T
+    #undef R3FL13TMP
     #undef R3FL13TM
 
 
@@ -5191,6 +5462,7 @@ template void optimize_pairs_analytic<float>(
         const float *, const float *, int,
         float *, bool, float, float, int, float,
         int, int, bool,
+        float, float, float,
         const float *, const float *,
         int, bool, int, bool, bool, float,
         bool, bool, int, int, int, int *, float *);
@@ -5203,6 +5475,7 @@ template void optimize_pairs_analytic<short>(
         const float *, const float *, int,
         float *, bool, float, float, int, float,
         int, int, bool,
+        float, float, float,
         const float *, const float *,
         int, bool, int, bool, bool, float,
         bool, bool, int, int, int, int *, float *);
@@ -5221,11 +5494,13 @@ template void optimize_pairs_field<float>(
         const int *,
         const float *, const float *, int,
         float, bool, int,
+        float, float, float,
         const QueryField *,
         int, int, int,
         int, int,
         int, int,
-        int, int, int, int *, float *);
+        int, int, int, int *, float *,
+        const QueryField *, float);
 template void optimize_pairs_field<short>(
         const float *, const int *, int,
         const short *, const r3_counts_t *, int,
@@ -5240,8 +5515,10 @@ template void optimize_pairs_field<short>(
         const int *,
         const float *, const float *, int,
         float, bool, int,
+        float, float, float,
         const QueryField *,
         int, int, int,
         int, int,
         int, int,
-        int, int, int, int *, float *);
+        int, int, int, int *, float *,
+        const QueryField *, float);

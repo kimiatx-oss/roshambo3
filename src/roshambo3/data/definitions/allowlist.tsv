@@ -1,2 +1,6 @@
-# sha256	rdkit_version	date_added
-766f9790513f8f94c67ec6d1c8b6d5bede59b81f6da8c2081f57e49fb28d9784	2026.09.1	2026-10-20
+# sha256	rdkit_version	date_added	releases
+# rdkit_version names the directory holding the text (a release it was copied from);
+# releases is every RDKit release known to ship exactly that text. Append-only.
+87ab54bd717af50a78a710d23e7737a2cafc96e5293bf6257ecdda86b6da3f65	2023.09.1	2026-12-15	2023.03.1-2026.03.3
+766f9790513f8f94c67ec6d1c8b6d5bede59b81f6da8c2081f57e49fb28d9784	2026.09.1	2026-10-20	2026.03.4-2026.09.2
+085f2194651ea7ef9e3740363540173bef1f83b69245db70853bab2e031d9806	2026.09.3	2026-12-15	2026.09.3

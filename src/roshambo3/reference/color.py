@@ -50,6 +50,7 @@ from typing import Callable, Optional
 
 import numpy as np
 
+from .. import similarity as _sim
 from .overlap import (color_overlap, pair_overlap, quaternion_matrix,
                       self_overlap, _CANONICAL_STARTS, _axis_angle_quat)
 
@@ -163,7 +164,9 @@ def score_columns(query_shape, library_shape,
                   library_color, library_types,
                   interaction_r, interaction_p,
                   mixing: float,
-                  pose_quat=None, pose_translation=None) -> dict:
+                  pose_quat=None, pose_translation=None,
+                  similarity: str = "tanimoto",
+                  tversky_weight=None) -> dict:
     """The nine scalar score columns, in float64, at a fixed pose.
 
     The single authority for what each of ``roshambo3.scores`` columns 0..8
@@ -225,8 +228,18 @@ def score_columns(query_shape, library_shape,
     c_aa = _color(a_c, ta, a_c, ta)
     c_bb = _color(b_c, tb, b_c, tb)
 
-    t_shape = guarded_tanimoto(v_ab, v_aa, v_bb)
-    t_color = guarded_tanimoto(c_ab, c_aa, c_bb)
+    # The ratio columns are whichever similarity was asked for; the volume
+    # columns are not, which is what lets a stored row be re-read under
+    # another. `guarded_tanimoto` remains the Tanimoto's own spelling and the
+    # default routes through it, so this module's existing fixtures are
+    # untouched.
+    if similarity == _sim.TANIMOTO:
+        t_shape = guarded_tanimoto(v_ab, v_aa, v_bb)
+        t_color = guarded_tanimoto(c_ab, c_aa, c_bb)
+    else:
+        coeffs = _sim.coefficients(similarity, tversky_weight)
+        t_shape = _sim.evaluate(v_ab, v_aa, v_bb, coeffs)
+        t_color = _sim.evaluate(c_ab, c_aa, c_bb, coeffs)
 
     return {
         # Column 0. The mixed single score -- NOT tanimoto_shape +
@@ -328,6 +341,34 @@ def color_overlap_gradient(query_color, query_types,
             return 0.0
         posed = apply_pose_elementwise(b_c, q, t)
         return color_overlap(a_c, ta, posed, tb, interaction_r, interaction_p)
+
+    return pose_gradient_numerical(value, pose_quat, pose_translation, h)
+
+
+def mixed_similarity_gradient(query_shape, library_shape,
+                              query_color, query_types,
+                              library_color, library_types,
+                              interaction_r, interaction_p, mixing: float,
+                              pose_quat, pose_translation,
+                              h: float = 1e-4,
+                              similarity: str = "tanimoto",
+                              tversky_weight=None) -> np.ndarray:
+    """Numerical pose gradient of the reported column 0, for any similarity.
+
+    The direction mode 3 must follow. Each channel's raw overlap derivative is
+    weighted by that channel's own dT/dC before mixing, and dT/dC depends on
+    the similarity: ``(wa*A + wb*B)/den^2``, which is the Tanimoto's
+    ``(A+B)/(A+B-C)^2`` and collapses to ``1/den`` for any Tversky. Getting
+    that weight wrong still produces a plausible pose, so this central
+    difference is what an analytic implementation has to agree with.
+    """
+    def value(q, t):
+        return score_columns(query_shape, library_shape, query_color,
+                             query_types, library_color, library_types,
+                             interaction_r, interaction_p, mixing, q, t,
+                             similarity=similarity,
+                             tversky_weight=tversky_weight)[
+                                 "tanimoto_combination"]
 
     return pose_gradient_numerical(value, pose_quat, pose_translation, h)
 

@@ -6,7 +6,8 @@ that keeps the GPU fed. It does not own the corpus (that is the source) or the
 result (that is the sink).
 
 **Multi-GPU is the caller's job, not this class's.** Run one engine per device
-over disjoint block ranges and merge with :meth:`TopK.merge`. ROSHAMBO2 split
+over disjoint block ranges and merge the sinks with
+:meth:`TopK.merge_sinks`. ROSHAMBO2 split
 work inside C++ under OpenMP, in two places that disagreed, and had to forbid
 the device top-K on more than one GPU because its state is per-device with its
 own atomics. Splitting here removes all three problems, and the determinism
@@ -20,6 +21,7 @@ import time
 import operator
 import platform
 import threading
+import weakref
 from functools import wraps
 from dataclasses import dataclass, field, fields
 from typing import Any, Optional
@@ -31,8 +33,10 @@ import numpy as np
 from .. import backend as backend_registry
 from ..backend.spec import ColorPlacement, PoseSearch, UpdateRule
 from .. import scores as _scores
+from .. import similarity as _similarity
 from ..scores import N_SCORE_COLUMNS, check_self_overlap_bound
 from .buffers import PinnedPool
+from ..penalty import PenaltySpec
 from .config import CPUWorkerOptions, ScreenConfig, unsupported_cells
 from .sink import HostTopK, MoleculeTopK, Sink, TopK
 
@@ -198,8 +202,27 @@ def _differs(a, b) -> bool:
 _CPU_WORKER_CONFIG_FIELDS = {
     "cpu_worker", "color", "mixing", "pose_search", "color_placement",
     "steps", "lr_t", "lr_q", "start_mode", "update_rule",
-    "budget_override", "field_spacing_a", "field_pad_a",
+    "budget_override", "field_spacing_a", "field_pad_a", "penalty",
+    # A ScreenConfig field absent from this set makes EVERY worker-route screen
+    # that sets it raise NotImplementedError below, so a new knob has to be
+    # listed here as well as implemented.
+    "similarity", "tversky_weight",
 }
+
+
+def _active_penalty(config):
+    """The config's penalty spec when it changes scoring, else None.
+
+    A spec with ``mu = 0`` is the baseline and is treated as absent, so it
+    neither builds a merged field nor changes any cache key.
+    """
+    penalty = config.penalty
+    if penalty is None:
+        return None
+    if not isinstance(penalty, PenaltySpec):
+        raise TypeError("ScreenConfig.penalty must be a roshambo3.penalty."
+                        f"PenaltySpec or None, got {type(penalty).__name__}")
+    return penalty if penalty.active else None
 
 
 def _cpu_worker_config_compatible(config) -> bool:
@@ -268,16 +291,42 @@ class Engine:
             raise ValueError("level must be conformer or molecule")
         factory = getattr(self.backend, "make_topk", None)
         if factory is not None:
-            return factory(k=k, level=level, rank_col=rank_col, context=self._context())
+            sink = factory(k=k, level=level, rank_col=rank_col, context=self._context())
+            # A context replaced later (see _context) strands every sink bound
+            # to the old one, so remember them to move them across.
+            self.__dict__.setdefault("_context_sinks", weakref.WeakSet()).add(sink)
+            return sink
         if level == "molecule":
             return MoleculeTopK(k=k, rank_col=rank_col)
         return (HostTopK if getattr(self.backend, "__name__", "") == "roshambo3.backend.cpu" else TopK)(
             k=k, rank_col=rank_col)
 
-    def _context(self):
+    def _context(self, penalty_kernels=False):
+        # A Metal context compiles its penalty kernels only when asked, so one
+        # made without them is replaced when a penalty arrives.
+        replaced = None
+        if (penalty_kernels and hasattr(self, "_backend_context")
+                and self._backend_context is not None
+                and not getattr(self._backend_context, "penalty_kernels", False)):
+            replaced = self._backend_context
+            replaced.close()
+            del self._backend_context
         if not hasattr(self, "_backend_context"):
             factory = getattr(self.backend, "create_context", None)
-            self._backend_context = factory(self.device_id, **self._backend_options) if factory else None
+            options = dict(self._backend_options)
+            if penalty_kernels:
+                options["penalty_kernels"] = True
+            self._backend_context = factory(self.device_id, **options) if factory else None
+        if replaced is not None:
+            # Sinks made by make_topk hold the context they were made on. One
+            # with no accumulated state moves to the new context; one that has
+            # already ranked rows keeps its (now closed) context and fails
+            # loudly when used, rather than mixing device buffers.
+            for sink in list(self.__dict__.get("_context_sinks", ())):
+                states = getattr(sink, "states", None) or []
+                if (getattr(sink, "context", None) is replaced
+                        and all(state is None for state in states)):
+                    sink.context = self._backend_context
         return self._backend_context
 
     # -- lifecycle ---------------------------------------------------------
@@ -305,7 +354,7 @@ class Engine:
         """A reused host score buffer.
 
         A screen is thousands of launches of the same shape, and allocating and
-        zeroing a fresh ``[n_rows, 20]`` float32 each time is 160 MB per launch
+        zeroing a fresh ``[n_rows, N_SCORE_COLUMNS]`` float32 each time is 168 MB per launch
         at a 250k block and 8 queries. The zeroing was never needed: the copy
         back overwrites every row the kernel owns.
         """
@@ -415,11 +464,69 @@ class Engine:
                 bool(config.color) != bool(source_color)):
             raise ValueError("config/source color layouts differ")
         sink = sink if sink is not None else self.make_topk(k=1000)
+        # Stamp the similarity onto the sink. A sink is constructed by the
+        # caller, before the config exists, so it cannot carry this itself --
+        # and TopK.merge's guard reads it with getattr, so without this the
+        # guard sees "tanimoto" on every sink and never refuses anything. It
+        # was dead code until here.
+        # The penalty is the same hazard: columns 0, 1 and 3 hold different
+        # quantities with and without a wall, and at different weights or walls,
+        # with nothing in the arrays to say which. Its identity names the field(s)
+        # and mu; None is "no penalty", which a spec with mu = 0 also is, since
+        # that is the baseline exactly.
+        early_penalty = _active_penalty(config)
+        try:
+            sink.similarity = config.similarity
+            sink.tversky_weight = config.tversky_weight
+            sink.penalty = None if early_penalty is None else early_penalty.identity
+        except AttributeError:
+            # A user sink with __slots__ or a frozen dataclass cannot be
+            # stamped. For the default that costs nothing -- an unstamped sink
+            # reads as the Tanimoto with no penalty. For anything else it would
+            # silently recreate the dead guard: results labelled as the default
+            # and merged with anything. Refuse instead.
+            if config.similarity != "tanimoto" or early_penalty is not None:
+                raise TypeError(
+                    f"{type(sink).__name__} cannot record how it was scored "
+                    f"(similarity={config.similarity!r}, penalty="
+                    f"{'none' if early_penalty is None else 'set'}); give it "
+                    "settable `similarity`, `tversky_weight` and `penalty` "
+                    "attributes, or the results could not be told apart from a "
+                    "default screen's.") from None
+        if early_penalty is not None:
+            early_penalty.check_queries(queries)
 
         if config.cpu_worker is not None:
             return self._run_cpu_worker_optin(
                 source, queries, config, sink, progress=progress,
                 canceled=canceled)
+        penalty = _active_penalty(config)
+        if penalty is not None and getattr(self.backend, "__name__", "") not in (
+                "roshambo3.backend.cuda", "roshambo3.backend.metal"):
+            # The merged query field exists on the CPU worker route, on CUDA and
+            # on Metal. Anywhere else, a silent baseline would report scores with
+            # no penalty in them.
+            raise NotImplementedError(
+                "ScreenConfig.penalty is supported only by the CPU worker "
+                "route (Engine(backend='cpu') with cpu_worker) and by the "
+                "CUDA and Metal backends; this route does not implement it")
+        if penalty is not None:
+            if getattr(self.backend, "screen_args", None) is not None:
+                # A Metal context compiles its penalty kernels only when asked.
+                # The sink was made on a context without them (make_topk does
+                # not know the config), so build the penalty context now and
+                # move a not-yet-used sink onto it; replacing the context later,
+                # mid-run, would strand the sink on a closed one. The opt-in
+                # refusal comes first, so nothing unvalidated is compiled for a
+                # user who has not asked for it.
+                require = getattr(self.backend, "require_penalty_opt_in", None)
+                if require is not None:
+                    require()
+                context = self._context(penalty_kernels=True)
+                held = getattr(sink, "context", None)
+                if held is not None and held is not context and getattr(
+                        held, "closed", False):
+                    sink.context = context
         # Switching away from the worker route releases its retained generation
         # rather than leaving unaccounted worker state behind an ordinary run.
         self._worker_query_cache = None
@@ -684,7 +791,8 @@ class Engine:
                         args = resolver(config, block.L,
                             getattr(block, "L_shape", 0) or block.L,
                             getattr(block, "color_offset", 0) or (getattr(block, "L_shape", 0) or block.L))
-                        args["context"] = self._context()
+                        args["context"] = self._context(
+                            penalty_kernels=_active_penalty(config) is not None)
                     else:
                         args = config.for_width(
                             block.L, device_id=self.device_id,
@@ -712,6 +820,11 @@ class Engine:
                             lambda: _default_config().for_width(
                                 _L, device_id=self.device_id, L_shape=_Ls,
                                 query_atoms=_qa, n_features=_nf))
+                    block_penalty = _active_penalty(config)
+                    if block_penalty is not None:
+                        # CUDA and Metal (checked in run()): the backend renders the
+                        # lattice at this bucket's resolved field spacing.
+                        args["penalty"] = block_penalty
                     out = (self._score_buffer(n_rows)
                            if (wants_dense and topk_handle is None) else None)
                     if before_block is not None:
@@ -749,6 +862,9 @@ class Engine:
                         # layout, and a second copy of the answer on the config
                         # would be a second thing to keep in agreement.
                         library_tile_mode=int(getattr(block, "tile_mode", 1)),
+                        # similarity / tversky_weight arrive through **args:
+                        # for_width() carries them, like every other setting
+                        # the backends take.
                         **args)
                     stats.launch_s += time.perf_counter() - t0
 
@@ -910,7 +1026,7 @@ class Engine:
             else:
                 topk_state_budget_bytes = integer
         if not 0 <= int(rank_column) < N_SCORE_COLUMNS:
-            raise ValueError("rank_column must be in [0, 19]")
+            raise ValueError(f"rank_column must be in [0, {N_SCORE_COLUMNS - 1}]")
         if level not in ("conformer", "molecule"):
             raise ValueError("level must be 'conformer' or 'molecule'")
         if int(color_grain) not in (0, 11, 16):
@@ -947,6 +1063,7 @@ class Engine:
         opt = config.resolved_optimizer()
         if not 0.0 <= float(config.mixing) <= 1.0:
             raise ValueError("mixing must be in [0, 1]")
+        _similarity.validate(config.similarity, config.tversky_weight)
         scalar_shape = (shape_backend, shape_grain, int(shape_width)) == (
             "scalar_analytic", "scalar", 1)
         retained_field_shape = (
@@ -1068,7 +1185,7 @@ class Engine:
         if interaction_r.ndim != 2 or interaction_p.shape != interaction_r.shape:
             raise ValueError("query interaction matrices must have matching 2-D shapes")
         if int(rank_column) >= N_SCORE_COLUMNS:
-            raise ValueError("rank_column must be in [0, 19]")
+            raise ValueError(f"rank_column must be in [0, {N_SCORE_COLUMNS - 1}]")
         if not descriptors:
             self._worker_query_cache = None
             self._worker_self_cache = None
@@ -1200,6 +1317,15 @@ class Engine:
         descriptor_bytes = len(descriptors_all) * 1024 + len(descriptors) * 512
         metadata_owned_bytes = int(getattr(
             source, "_cpu_metadata_owned_bytes", 0))
+        penalty = _active_penalty(config)
+        if penalty is not None:
+            # run() does this too; this entry point is public and called directly.
+            penalty.check_queries(queries)
+        if penalty is not None and not retained_field_shape:
+            raise NotImplementedError(
+                "ScreenConfig.penalty needs the field shape route "
+                "(pipelined width-8 field); this request would not use it")
+
         def field_context_bound(spacing):
             if not retained_field_shape:
                 return 0
@@ -1222,6 +1348,20 @@ class Engine:
                         "field spacing/padding implies an unrepresentable grid")
                 cells = np.ceil(cell_extents)
                 nodes = np.maximum(1, cells.astype(np.int64) + 2) + 1
+                if penalty is not None:
+                    # The merged lattice covers the query box AND the penalty
+                    # lattice, and the penalty lattice is kept as a second
+                    # field for the exact rescore (plus its own Python copy).
+                    # Rendering here is not wasted: the spec caches it.
+                    lat = penalty.lattice(qc[query_row], n_real, spacing, query_row)
+                    lo = np.minimum(xyz.min(axis=0) - field_padding, lat.origin)
+                    hi = np.maximum(xyz.max(axis=0) + field_padding, lat.upper)
+                    union = np.ceil((hi - lo) / spacing).astype(np.int64)
+                    # nodes = cells + 1, plus two cells of float-ceil slack
+                    nodes = np.maximum(nodes, union + 3)
+                    px, py, pz = lat.shape_xyz
+                    total += ((px * py * pz * 4 + px * 4 * py + px * 4 + 8) * 4 +
+                              lat.values.nbytes + lat.gradients.nbytes)
                 nx, ny, nz = (int(nodes[0]), int(nodes[1]), int(nodes[2]))
                 zero_tail_floats = nx * 4 * ny + nx * 4 + 8
                 total += ((nx * ny * nz * 4 + zero_tail_floats) * 4)
@@ -1338,11 +1478,16 @@ class Engine:
             policy_cache_key = None
         color_codes_key = (None if color_codes is None else
                            (tuple(color_codes.shape), color_codes.tobytes()))
+        penalty_identity = None if penalty is None else penalty.identity
         query_context_key = (
             "t217-static-color-field-v1", mode, query_binding, native_identity,
             shape_backend, shape_grain, int(shape_width), field_storage,
             field_interpolation, spacing_contexts,
-            field_padding, int(color_grain), policy_cache_key,
+            field_padding,
+            # A prepared handle IS the penalized field; reusing one built for
+            # another penalty (or none) would score with the wrong wall.
+            penalty_identity,
+            int(color_grain), policy_cache_key,
             color_codes_key, color_field_spacing, color_field_padding)
         query_context_cache_hit = (previous_contexts is not None and
                                    previous_contexts[0] == query_context_key)
@@ -1379,7 +1524,7 @@ class Engine:
                 shape_width=int(shape_width), field_spacing_angstrom=spacing,
                 field_padding_angstrom=field_padding,
                 field_storage=field_storage,
-                field_interpolation=field_interpolation)
+                field_interpolation=field_interpolation, penalty=penalty)
             if mode != "combo":
                 from .cpu_modes import prepare_query_context
                 shared_queries = prepare_query_context(self.backend, qc, qt, qn,
@@ -1645,7 +1790,9 @@ class Engine:
                         spacing=spacing, padding=field_padding, opt=opt,
                         start_mode=config.start_mode, mixing=config.mixing,
                         rescore=mode == "rescore",final_start_policy=final_start_policy,
-                        library_self_supplied=supplied)
+                        library_self_supplied=supplied,
+                        similarity=config.similarity,
+                        tversky_weight=config.tversky_weight)
                     block_sink.ingest_scores(rows, pairs_q, pairs_t)
                     # Counted from the values actually handed to the native
                     # scorer (and, for shape, checked against every row's
@@ -1681,6 +1828,12 @@ class Engine:
                     canonical_color_kernel=bool(canonical_color_kernel),
                     final_start_policy=final_start_policy,
                     mixing=float(config.mixing),
+                    # Without these the combo branch of the worker route --
+                    # the DEFAULT production CPU path -- silently scored and
+                    # ranked on the Tanimoto while reporting success.
+                    similarity=config.similarity,
+                    tversky_weight=config.tversky_weight,
+
                     shape_backend=shape_backend, shape_grain=shape_grain,
                     shape_width=int(shape_width),
                     shape_field_spacing_angstrom=spacing,

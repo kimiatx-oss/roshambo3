@@ -162,13 +162,25 @@ def test_writer_is_byte_identical_to_the_reference_and_the_committed_corpus(
     exp = EXPECTED[variant]
     for name, e in exp["groups"].items():
         assert _sha(mine / name) == _sha(ref / name) == e["file_sha256"], name
-    assert _sha(mine / "corpus.json") == _sha(ref / "corpus.json") == _sha(DATA / variant / "corpus.json")
+    # corpus.json records molecules_sha256, the hash of a parquet file whose footer
+    # names the pyarrow release, so that one field is compared only when the
+    # release matches the fixtures'. Everything else in corpus.json is exact.
+    import pyarrow
+    same_pyarrow = pyarrow.__version__ == EXPECTED["provenance"].get("pyarrow")
+    assert _sha(mine / "corpus.json") == _sha(ref / "corpus.json")
+    got = json.loads((mine / "corpus.json").read_bytes())
+    committed = json.loads((DATA / variant / "corpus.json").read_bytes())
+    if same_pyarrow:
+        assert _sha(mine / "corpus.json") == _sha(DATA / variant / "corpus.json")
+    else:
+        got.pop("molecules_sha256")
+        committed.pop("molecules_sha256")
+    assert got == committed
     assert (mine / "build.json").read_bytes() == (DATA / variant / "build.json").read_bytes()
     # molecules.parquet: identical between the two writers; identical to the
     # committed file except the footer's created_by (the pyarrow release)
     assert _sha(mine / "molecules.parquet") == _sha(ref / "molecules.parquet")
-    import pyarrow
-    if pyarrow.__version__ == EXPECTED["provenance"].get("pyarrow"):
+    if same_pyarrow:
         assert _sha(mine / "molecules.parquet") == _sha(DATA / variant / "molecules.parquet")
 
 

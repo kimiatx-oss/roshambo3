@@ -14,6 +14,7 @@ from roshambo3.format import Catalog
 from roshambo3.format.r3g import reference, writer
 from roshambo3.format.r3g.reader import open_corpus, verify
 from roshambo3.results import QueryHits, ScreenResult
+from roshambo3.scores import N_SCORE_COLUMNS
 
 
 def _molecule(mol_id, *, n_conf=2, n_real=3, ext_id="name", smiles="CCO"):
@@ -86,7 +87,7 @@ def test_screen_result_emits_durable_identity_and_preserves_gid_tie_order(tmp_pa
     ])
     catalog = Catalog(corpus)
     gids = np.asarray([catalog.gid_for(900, 0), catalog.gid_for(200, 1)])
-    scores = np.zeros((2, 20), dtype=np.float32)
+    scores = np.zeros((2, N_SCORE_COLUMNS), dtype=np.float32)
     hit = QueryHits("q", 0, gids, scores, rank_col=0, level="conformer",
                     mol_id=np.asarray([900, 200]), conf_idx=np.asarray([0, 1]))
     result = ScreenResult([hit], corpus=corpus, _catalog=catalog)
@@ -107,7 +108,7 @@ def test_cli_csv_keeps_formula_like_ext_id_as_text(tmp_path):
         _molecule(200, ext_id='=HYPERLINK("https://bad")')])
     catalog = Catalog(corpus)
     gid = np.asarray([catalog.gid_for(200, 0)])
-    scores = np.zeros((1, 20), dtype=np.float32)
+    scores = np.zeros((1, N_SCORE_COLUMNS), dtype=np.float32)
     result = ScreenResult([
         QueryHits("query", 0, gid, scores, mol_id=np.asarray([200]),
                   conf_idx=np.asarray([0]))], corpus=corpus, _catalog=catalog)
@@ -134,7 +135,7 @@ def test_web_merge_keeps_gid_rank_order_and_compares_by_canonical_identity():
     from roshambo3.web.screening import merge_hits
     from roshambo3.metrics.ranking import canonical_ids
 
-    scores = np.zeros((2, 20), dtype=np.float32)
+    scores = np.zeros((2, N_SCORE_COLUMNS), dtype=np.float32)
     mol_ids = [np.asarray([900, 200])]
     conf_indices = [np.asarray([0, 1])]
     first = merge_hits([(scores, np.asarray([7, 8]))], mol_ids, 2, 0,
@@ -382,7 +383,7 @@ def test_cli_threads_run_scoped_definition_trust(tmp_path, monkeypatch, capsys):
 
     class Result:
         stats = SimpleNamespace(n_conformers=1, wall_s=0.01, conformers_per_s=100.0)
-        hits = [QueryHits("query", 0, np.asarray([0]), np.zeros((1, 20), np.float32),
+        hits = [QueryHits("query", 0, np.asarray([0]), np.zeros((1, N_SCORE_COLUMNS), np.float32),
                           level="molecule", mol_id=np.asarray([200]),
                           conf_idx=np.asarray([0]))]
 

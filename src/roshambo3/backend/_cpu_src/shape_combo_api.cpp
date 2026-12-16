@@ -73,22 +73,71 @@ ShapeEvaluatorConfig make_config(int backend, int grain, int width,
 }
 
 // Backend dispatch. Each factory owns its own grain/width validation.
-PreparedShapeEvaluatorHandle
-make_shape_evaluator(const ShapeEvaluatorConfig& config, const Conformer& query,
-                     ShapeQueryMetadata metadata) {
+PreparedShapeEvaluatorHandle make_shape_evaluator(
+    const ShapeEvaluatorConfig& config, const Conformer& query,
+    ShapeQueryMetadata metadata,
+    std::shared_ptr<const ShapePenaltyInput> penalty = nullptr) {
     switch (config.backend) {
     case ShapeBackend::ScalarAnalytic:
     case ShapeBackend::AnalyticSimd:
+        if (penalty)
+            throw std::invalid_argument(
+                "a penalty field requires a field shape backend; the analytic "
+                "backends have no lattice to merge it into");
         return make_analytic_shape_evaluator(config, query, metadata);
     case ShapeBackend::ScalarField:
-        return make_scalar_field_shape_evaluator(config, query, metadata);
+        return make_scalar_field_shape_evaluator(config, query, metadata,
+                                                 std::move(penalty));
     case ShapeBackend::PairedChannelField:
-        return make_paired_channel_field_shape_evaluator(config, query,
-                                                         metadata);
+        return make_paired_channel_field_shape_evaluator(
+            config, query, metadata, std::move(penalty));
     case ShapeBackend::PipelinedField:
-        return make_pipelined_field_shape_evaluator(config, query, metadata);
+        return make_pipelined_field_shape_evaluator(config, query, metadata,
+                                                    std::move(penalty));
     }
     throw std::invalid_argument("unsupported combo shape backend");
+}
+
+// One penalty lattice from Python: `None`, or the tuple
+// (origin[3] float64, spacing, values[nz,ny,nx] float32,
+//  gradients[nz,ny,nx,3] float32, mu, digest). Copied, so the evaluator owns
+// its data. Validation of the numbers themselves happens where the lattice is
+// merged (validate_penalty_input); this checks only the shapes it must read.
+std::shared_ptr<const ShapePenaltyInput> penalty_from_python(py::handle item) {
+    if (item.is_none()) return nullptr;
+    if (!py::isinstance<py::tuple>(item) || py::len(item) != 6)
+        throw std::invalid_argument(
+            "a penalty is None or (origin, spacing, values, gradients, mu, "
+            "digest)");
+    py::tuple t = py::reinterpret_borrow<py::tuple>(item);
+    auto origin = py::array_t<double, py::array::c_style |
+                                          py::array::forcecast>::ensure(t[0]);
+    auto values = py::array_t<float, py::array::c_style |
+                                         py::array::forcecast>::ensure(t[2]);
+    auto gradients = py::array_t<float, py::array::c_style |
+                                            py::array::forcecast>::ensure(t[3]);
+    if (!origin || origin.ndim() != 1 || origin.shape(0) != 3 || !values ||
+        values.ndim() != 3 || !gradients || gradients.ndim() != 4 ||
+        gradients.shape(3) != 3 || gradients.shape(0) != values.shape(0) ||
+        gradients.shape(1) != values.shape(1) ||
+        gradients.shape(2) != values.shape(2))
+        throw std::invalid_argument(
+            "penalty origin must be [3], values [nz,ny,nx], gradients "
+            "[nz,ny,nx,3]");
+    auto input = std::make_shared<ShapePenaltyInput>();
+    for (int a = 0; a < 3; ++a)
+        input->origin[a] = origin.data()[a];
+    input->spacing = t[1].cast<double>();
+    // numpy order is [z][y][x]; the input records node counts as (nx, ny, nz).
+    input->nodes[0] = int(values.shape(2));
+    input->nodes[1] = int(values.shape(1));
+    input->nodes[2] = int(values.shape(0));
+    input->values.assign(values.data(), values.data() + values.size());
+    input->gradients.assign(gradients.data(),
+                            gradients.data() + gradients.size());
+    input->mu = t[4].cast<float>();
+    input->digest = t[5].cast<std::string>();
+    return input;
 }
 
 py::dict stamp_dict(const ShapeEvaluatorStamp& stamp) {
@@ -107,13 +156,16 @@ py::dict stamp_dict(const ShapeEvaluatorStamp& stamp) {
 
 }  // namespace
 
-PreparedShapeEvaluatorSetHandle
-prepare_shape_evaluator_set(const float* query_reduced, int query_capacity,
-                            const int32_t* query_atoms, size_t query_count,
-                            const ShapeEvaluatorConfig& config) {
+PreparedShapeEvaluatorSetHandle prepare_shape_evaluator_set(
+    const float* query_reduced, int query_capacity, const int32_t* query_atoms,
+    size_t query_count, const ShapeEvaluatorConfig& config,
+    const std::vector<std::shared_ptr<const ShapePenaltyInput>>* penalties) {
     if (query_capacity < 0 || (query_count != 0 && query_atoms == nullptr) ||
         (query_count != 0 && query_capacity != 0 && query_reduced == nullptr))
         throw std::invalid_argument("invalid reduced combo shape queries");
+    if (penalties != nullptr && penalties->size() != query_count)
+        throw std::invalid_argument(
+            "penalties must have one entry per query row");
     // `preparation_seconds` covers every row, field builds included; the
     // field_* totals break the field share out of it.
     auto result = std::make_shared<PreparedShapeEvaluatorSet>();
@@ -130,8 +182,9 @@ prepare_shape_evaluator_set(const float* query_reduced, int query_capacity,
         const float* row_xyz =
             n == 0 ? nullptr : query_reduced + row * size_t(query_capacity) * 3;
         const Conformer query{row_xyz, n};
-        PreparedShapeEvaluatorHandle evaluator =
-            make_shape_evaluator(config, query, ShapeQueryMetadata{int(row)});
+        PreparedShapeEvaluatorHandle evaluator = make_shape_evaluator(
+            config, query, ShapeQueryMetadata{int(row)},
+            penalties != nullptr ? (*penalties)[row] : nullptr);
         if (config.backend == ShapeBackend::ScalarField ||
             config.backend == ShapeBackend::PairedChannelField ||
             config.backend == ShapeBackend::PipelinedField) {
@@ -231,7 +284,7 @@ void bind_shape_combo_api(py::module_& module) {
         [](py::array_t<float, py::array::c_style> coords,
            py::array_t<int32_t, py::array::c_style> query_atoms, int backend,
            int grain, int width, float spacing, float padding,
-           int field_storage, int field_interpolation) {
+           int field_storage, int field_interpolation, py::object penalties) {
             if (coords.ndim() != 3 ||
                 (coords.shape(2) != 3 && coords.shape(2) != 4) ||
                 query_atoms.ndim() != 1 ||
@@ -259,16 +312,27 @@ void bind_shape_combo_api(py::module_& module) {
                             COORD_SCALE *
                             src[size_t(atom) * size_t(stride) + size_t(axis)];
             }
-            return prepare_shape_evaluator_set(reduced.data(), capacity,
-                                               query_atoms.data(), nq, config);
+            std::vector<std::shared_ptr<const ShapePenaltyInput>> rows;
+            if (!penalties.is_none()) {
+                py::sequence seq = py::reinterpret_borrow<py::sequence>(penalties);
+                if (py::len(seq) != nq)
+                    throw std::invalid_argument(
+                        "penalties must be None or one entry per query row");
+                for (size_t row = 0; row < nq; ++row)
+                    rows.push_back(penalty_from_python(seq[row]));
+            }
+            return prepare_shape_evaluator_set(
+                reduced.data(), capacity, query_atoms.data(), nq, config,
+                penalties.is_none() ? nullptr : &rows);
         },
         py::arg("query_coords"), py::arg("query_n_atoms"),
         py::arg("shape_backend"), py::arg("shape_grain"),
         py::arg("shape_width") = 1, py::arg("field_spacing_angstrom") = 0.0f,
         // The 8 A padding default matches the CPU field path's halo.
         py::arg("field_padding_angstrom") = 8.0f, py::arg("field_storage") = 0,
-        py::arg("field_interpolation") = 0,
-        "Build immutable query-scoped evaluators for mode-3 combo scoring.");
+        py::arg("field_interpolation") = 0, py::arg("penalties") = py::none(),
+        "Build immutable query-scoped evaluators for mode-3 combo scoring. "
+        "`penalties` is None or one penalty tuple (or None) per query row.");
     module.def(
         // The stamp for a config without preparing a query: builds a
         // throwaway evaluator on an empty query and reports what it would

@@ -16,6 +16,7 @@ from roshambo3.web.store import Store
 from roshambo3.web.chemistry import prepare_query, molblock_at
 from roshambo3.web.screening import merge_hits
 from roshambo3.web.app import create_app
+from roshambo3.scores import N_SCORE_COLUMNS
 
 
 def molecule(smiles="CCO", name="ethanol"):
@@ -44,7 +45,7 @@ def test_ensemble_merge_matches_exhaustive_max_pool():
     rng = np.random.default_rng(42)
     mids = np.repeat(np.arange(25, dtype=np.int64) + 2**60, 2)
     gids = np.arange(len(mids))
-    scores = rng.integers(1, 9, size=(4, len(mids), 20)).astype(np.float32)
+    scores = rng.integers(1, 9, size=(4, len(mids), N_SCORE_COLUMNS)).astype(np.float32)
     for col in (0, 1):
         for k in (1, 7, 25, 50):
             gold = {}
@@ -237,7 +238,7 @@ def test_engine_callbacks_release_buffers(tmp_path):
         # The engine launches dense -- no pair list.
         assert kwargs["pair_query_row"] is None and kwargs["pair_library_row"] is None
         return np.zeros((kwargs["query_coords"].shape[0]
-                          * kwargs["library_counts"].shape[0], 20), np.float32)
+                          * kwargs["library_counts"].shape[0], N_SCORE_COLUMNS), np.float32)
     backend = SimpleNamespace(score_pairs=score_pairs, available=lambda: False)
     class Sink:
         def prepare(self, *args): pass
@@ -397,7 +398,7 @@ def test_screen_adapter_and_persisted_overlays(tmp_path, monkeypatch, mode):
             assert config.color == (mode != "shape")
             assert config.color_placement == (ColorPlacement.IN_GRADIENT if mode == "combo" else ColorPlacement.AT_POSE)
             assert sink.rank_col == (1 if mode == "shape" else 0)
-            scores = np.zeros((2, 20), np.float32)
+            scores = np.zeros((2, N_SCORE_COLUMNS), np.float32)
             scores[:, 9] = scores[:, 16] = 1
             scores[:, :3] = [[0.6, 0.6, 0.6], [0.5, 0.5, 0.5]]
             second = scores.copy()

@@ -203,6 +203,64 @@ class ColorPlacement(enum.IntEnum):
     ``doc/ARCHITECTURE.md`` describes. Four evaluations."""
 
 
+class ColorMode(enum.Enum):
+    """The three color modes, as one value instead of two fields.
+
+    The same three states are spelled three ways in this codebase, which is
+    how a caller ends up in a mode they did not ask for:
+
+    * ``(color: bool, ColorPlacement)`` on :class:`ScreenConfig` and the CPU
+      backend. Two fields for three states, so a fourth combination --
+      color off with an ``IN_GRADIENT`` placement -- is representable and
+      means nothing, and "which mode is this" has to be re-derived wherever
+      it is needed.
+    * ``MODE_*`` strings in :mod:`roshambo3.reference.color`, for the oracle.
+    * The prose names "mode 1/2/3" in the docs and the kernels.
+
+    This is the one vocabulary. Its values are **exactly** the ``MODE_*``
+    strings, so converting to the oracle's spelling is ``.value`` and there is
+    no second table to keep in agreement.
+
+    The concrete trap it closes: ``cpu.score_pairs(color=True)`` with no mode
+    silently selects :attr:`RESCORE_AT_POSE`, and nothing in the signature says
+    :attr:`COMBO_OPTIMAL` exists. A caller who wants color to steer the pose
+    gets color rescored at a pose chosen without it, and the scores look
+    entirely reasonable.
+    """
+
+    SHAPE_ONLY = "shape_only"
+    """Mode 1. Color is not scored; columns 2, 4, 7 and 8 are zero."""
+
+    RESCORE_AT_POSE = "shape_pose_color_rescore"
+    """Mode 2. The pose is the shape-only one, bit for bit; color is evaluated
+    once at it. Color cannot move the pose."""
+
+    COMBO_OPTIMAL = "combo_optimal"
+    """Mode 3. The optimizer ascends the mixed objective, so color steers the
+    search and can change both the pose and the winning start."""
+
+    @classmethod
+    def of(cls, color: bool, placement: "ColorPlacement") -> "ColorMode":
+        """The mode a ``(color, placement)`` pair names."""
+        if not color:
+            return cls.SHAPE_ONLY
+        return (cls.COMBO_OPTIMAL
+                if ColorPlacement(placement) is ColorPlacement.IN_GRADIENT
+                else cls.RESCORE_AT_POSE)
+
+    @property
+    def scores_color(self) -> bool:
+        """Whether any color column is populated."""
+        return self is not ColorMode.SHAPE_ONLY
+
+    @property
+    def placement(self) -> "ColorPlacement":
+        """The placement this mode implies. Meaningless for SHAPE_ONLY, which
+        reports ``AT_POSE`` because nothing is placed."""
+        return (ColorPlacement.IN_GRADIENT if self is ColorMode.COMBO_OPTIMAL
+                else ColorPlacement.AT_POSE)
+
+
 #: Padded widths for which REGISTER residency is instantiated.
 #:
 #: This is the host-side mirror of the ladder's ``apl_`` list -- ``L = apl * WA``

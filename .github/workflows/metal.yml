@@ -14,7 +14,7 @@ jobs:
       - run: |
           wheels=(dist/*.whl)
           python -m pip install "${wheels[0]}[web]"
-      - run: python -m pytest tests/test_metal.py tests/test_metal_cli.py tests/test_web.py --numerics-profile cpu-cuda-metal --numerics-report-dir numerics-coverage --numerics-panel-stamp seeded-numerics-v1
+      - run: python -m pytest tests/test_metal.py tests/test_metal_cli.py tests/test_similarity_metal.py tests/test_web.py --numerics-profile cpu-cuda-metal --numerics-report-dir numerics-coverage --numerics-panel-stamp seeded-numerics-v1
       - name: upload numerical coverage
         if: always()
         uses: actions/upload-artifact@v4

@@ -83,6 +83,7 @@ import numpy as np
 import pytest
 
 from roshambo3 import numerics
+from roshambo3.scores import N_SCORE_COLUMNS, PENALTY_OVERLAP, widen_baseline
 from roshambo3.backend import cuda as backend
 
 GOLDEN = pathlib.Path(__file__).resolve().parent / "data" / "golden_scores.npz"
@@ -146,7 +147,12 @@ class TestTheGoldenScoresAreReproduced:
     @pytest.mark.parametrize("kernel", ["field"])
     def test_scores_are_bit_identical(self, golden, kernel):
         got = self._recompute(golden)[kernel]
+        # A fixture committed before the penalty column existed is widened
+        # with its zero column: a run with no penalty must reproduce the
+        # baseline columns bit for bit and write exactly 0.0 in the new one.
         want = golden[kernel]
+        if want.shape[1] == PENALTY_OVERLAP:
+            want = widen_baseline(want)
         assert got.shape == want.shape
         if np.array_equal(got, want):
             return
@@ -207,14 +213,17 @@ class TestResultInvariantsHoldOnRealOutput:
         inequalities, not bit comparisons, so they must hold on every
         architecture and toolkit. A build where they do not is broken
         regardless of which one generated the fixture."""
-        assert numerics.check_result_invariants(golden[kernel]) == []
+        rows = golden[kernel]
+        if rows.shape[1] == PENALTY_OVERLAP:
+            rows = widen_baseline(rows)
+        assert numerics.check_result_invariants(rows) == []
 
 
 class TestTheInvariantsThemselves:
     """The checker has to fail on a broken block, or it certifies nothing."""
 
     def _clean(self, n=4):
-        s = np.zeros((n, 20), np.float32)
+        s = np.zeros((n, N_SCORE_COLUMNS), np.float32)
         s[:, 9] = 1.0        # unit quaternion
         s[:, 5] = 10.0       # V_AA
         s[:, 6] = 20.0       # V_BB
@@ -257,7 +266,7 @@ class TestTheInvariantsThemselves:
         assert numerics.check_result_invariants(self._clean()) == []
 
     def test_a_wrong_shaped_block_is_refused_rather_than_guessed_at(self):
-        with pytest.raises(ValueError, match=r"\[n, 20\]"):
+        with pytest.raises(ValueError, match=rf"\[n, {N_SCORE_COLUMNS}\]"):
             numerics.check_result_invariants(np.zeros((4, 19), np.float32))
 
     def test_assert_form_raises_with_the_detail(self):

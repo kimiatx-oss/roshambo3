@@ -39,9 +39,9 @@ class QueryHits:
     gids: np.ndarray
     """Global conformer ids."""
     scores: np.ndarray
-    """``[n, 20]`` float32; see :mod:`roshambo3.scores` for the columns."""
+    """``[n, N_SCORE_COLUMNS]`` float32; see :mod:`roshambo3.scores` for the columns."""
     rank_col: int = 0
-    """Which of the 20 score columns the rows were ranked on.
+    """Which of the score columns the rows were ranked on.
 
     It cannot be recovered from the arrays -- every row carries all the columns,
     so a list ranked on column 7 looks exactly like one ranked on column 0 --
@@ -59,6 +59,32 @@ class QueryHits:
     """Durable molecule identity for each hit, parallel to ``gids``."""
     conf_idx: Optional[np.ndarray] = None
     """Conformer offset within its molecule, parallel to ``gids``."""
+
+    #: Which similarity columns 0-2 are, and its weight if it has one.
+    #:
+    #: Carried for exactly the reason :attr:`rank_col` is, and it is the same
+    #: hazard one step further on: the ratio columns cannot say which
+    #: similarity produced them, so a Tversky list and a Tanimoto list are
+    #: indistinguishable from the arrays alone. Merging one into the other, or
+    #: comparing their scores, is then silently meaningless rather than an
+    #: error. Columns 3-8 are similarity-independent, so a stored row can
+    #: always be re-interpreted under another -- but only if you know which it
+    #: currently is.
+    #:
+    #: LAST in the field order on purpose. QueryHits is constructed
+    #: positionally in places (web/screening.py builds one with six positional
+    #: arguments), so a field inserted in the middle silently shifts every
+    #: argument after it -- which is how an earlier version of this change made
+    #: `level="molecule"` land in `similarity`.
+    similarity: str = "tanimoto"
+    tversky_weight: "Optional[float]" = None
+
+    #: The penalty field the scores were taken under: its identity (field(s) and
+    #: mu), or None for none. Same reasoning, same position rule. With a wall,
+    #: columns 0, 1 and 3 are penalized quantities (``V' = V - mu*E``) and
+    #: column 20 says how much was removed, but nothing in a row says that a
+    #: wall was there at all.
+    penalty: "Optional[str]" = None
 
     def __len__(self) -> int:
         return int(self.gids.size)
@@ -264,13 +290,35 @@ class ScreenResult:
         return out
 
     def to_table(self, query: Optional[int] = None) -> dict:
-        """A flat, plain-Python table of hits. Column names, not indices."""
+        """A flat, plain-Python table of hits. Column names, not indices.
+
+        Carries a ``similarity`` column, ``tversky_weight`` when any row has
+        one, and ``penalty`` (the penalty field's identity) when any row was
+        scored under one. The score columns keep their historical ``tanimoto_*`` names
+        because they are the row layout and renaming them would break every
+        existing reader -- which is exactly why the similarity has to be said
+        somewhere: on a Tversky run those columns do not hold Tanimotos, and an
+        exported table is the point where that stops being recoverable from the
+        objects around it. Columns 3-8 are similarity-independent, so a reader
+        who knows which similarity a table is can always recompute another.
+        """
         rows = self.hits if query is None else [self.hits[query]]
         cols: dict[str, list] = {"query": [], "gid": [], "mol_id": [], "conf_idx": []}
         for name in S.COLUMN_INDEX:
             cols[name] = []
+        cols["similarity"] = []
+        weighted = any(getattr(h, "tversky_weight", None) is not None
+                       for h in rows)
+        if weighted:
+            cols["tversky_weight"] = []
+        penalized = any(getattr(h, "penalty", None) is not None for h in rows)
+        if penalized:
+            cols["penalty"] = []
         for h in rows:
             self._ensure_hit_identity(h)
+            sim = getattr(h, "similarity", "tanimoto")
+            weight = getattr(h, "tversky_weight", None)
+            penalty = getattr(h, "penalty", None)
             for i in range(len(h)):
                 cols["query"].append(h.query_name)
                 cols["gid"].append(int(h.gids[i]))
@@ -278,6 +326,12 @@ class ScreenResult:
                 cols["conf_idx"].append(int(h.conf_idx[i]))
                 for name, idx in S.COLUMN_INDEX.items():
                     cols[name].append(float(h.scores[i, idx]))
+                cols["similarity"].append(sim)
+                if weighted:
+                    cols["tversky_weight"].append(
+                        None if weight is None else float(weight))
+                if penalized:
+                    cols["penalty"].append(penalty)
         return cols
 
     def to_pandas(self, query: Optional[int] = None):

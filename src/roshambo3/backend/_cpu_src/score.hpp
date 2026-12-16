@@ -358,6 +358,16 @@ struct PairResult {
     float pose_q[4] = {1.0f, 0.0f, 0.0f, 0.0f};
     float pose_t[3] = {0.0f, 0.0f, 0.0f};
     int best_start = 0;
+    //: mu * E at the winning pose, in reduced overlap units (the penalty field's
+    //: subtracted share of `s_ab`; doc/PENALTY_FIELD.md). Exactly 0 without one.
+    float penalty_s = 0.0f;
+    //: Whether any start was taken. The "no start" marker in `tanimoto_shape`
+    //: (-1, or -inf on the winner-only field arm) is a VALUE, and a penalized
+    //: ratio is allowed to reach it: a heavy wall drives the Tanimoto toward -1
+    //: and float32 rounds it to exactly -1.0f. Whether to recompute the ratio
+    //: from the overlaps is therefore decided by this flag, never by comparing
+    //: the ratio with a sentinel.
+    bool started = false;
 };
 
 // --- the pose search -----------------------------------------------------
@@ -380,6 +390,22 @@ static inline PairResult optimize_pair(const Conformer& a, const Conformer& b,
     best.s_aa = s_aa;
     best.s_bb = s_bb;
     best.tanimoto_shape = -1.0f;
+
+    // The start is SELECTED on the raw overlap, not on the Tanimoto. `s_aa`
+    // and `s_bb` are self-overlaps -- fixed for the pair and invariant under
+    // the rigid motion the optimizer applies -- so `s_aa + s_bb` is constant
+    // across starts and T = s_ab / (s_aa + s_bb - s_ab) is strictly increasing
+    // in s_ab. The two orderings are therefore the same function: the winner is
+    // identical in exact arithmetic, and comparing the overlap does not resolve
+    // a float32 near-tie through a divide. This is what the CUDA field path
+    // (kernels.cu, `sv[0] = acc[7]`) and Metal (kernels.metal, `key = ov.x`)
+    // already do; see NUMERICS_POLICY section 4i. The divide now runs once per
+    // pair instead of once per start.
+    float best_sel = -1.0f;  // below any real overlap, which is non-negative
+    // Explicit, because every start can be skipped by the signed-permutation
+    // check below -- in which case no conversion may run and the -1 sentinel
+    // in `tanimoto_shape` must reach the caller unchanged.
+    bool have_start = false;
 
     const float gnorm = 1.0f / (s_aa + s_bb);
     const int n_starts = start_count(start_mode);
@@ -428,19 +454,15 @@ static inline PairResult optimize_pair(const Conformer& a, const Conformer& b,
             if (census) ++census->optimizer_steps;
         }
 
-        const float den = s_aa + s_bb - s_ab;
-        // Consistent self-overlaps keep `den` at least half their sum, so a
-        // non-positive one means inconsistent inputs: it scores 0 here and on
-        // the device alike, and the engine refuses the row. Every CPU
-        // shape site uses this same guard.
-        const float ts = (den > 0.0f) ? (s_ab / den) : 0.0f;
-        // Descending score, ties by ASCENDING start index -- the same
+        // Descending overlap, ties by ASCENDING start index -- the same
         // tie-break the device's cross-start argmax uses, so the answer is
         // independent of the order the starts happen to be visited in.
-        if (ts > best.tanimoto_shape) {
-            best.tanimoto_shape = ts;
+        if (s_ab > best_sel) {
+            best_sel = s_ab;
             best.s_ab = s_ab;
             best.best_start = n;
+            best.started = true;
+            have_start = true;
             float q_conj[4] = {q_start[0], -q_start[1], -q_start[2],
                                -q_start[3]};
             quat_mul(q, q_conj, best.pose_q);
@@ -448,6 +470,30 @@ static inline PairResult optimize_pair(const Conformer& a, const Conformer& b,
                 best.pose_t[k] = t[k] / COORD_SCALE;
         }
         if (census) ++census->starts;
+    }
+    if (have_start) {
+        const float den = s_aa + s_bb - best.s_ab;
+        // Consistent self-overlaps keep `den` at least half their sum
+        // (Cauchy-Schwarz gives s_ab <= sqrt(s_aa*s_bb) <= (s_aa+s_bb)/2), so a
+        // non-positive one means inconsistent inputs: it scores 0 here and on
+        // the device alike, and the engine refuses the row. Every CPU shape
+        // site uses this same guard.
+        //
+        // Selecting on the overlap rather than on the guarded ratio changes
+        // which start wins only on inconsistent inputs -- a start whose
+        // overlap exceeds `s_aa + s_bb`, which Cauchy-Schwarz forbids when the
+        // self-overlaps describe these coordinates. The old code clamped such a
+        // start's ratio to 0 and so preferred a consistent one; this reports
+        // the genuinely largest overlap.
+        //
+        // That is a VISIBLE change, not a no-op: `check_self_overlap_bound`
+        // refuses at `2*V_AB > V_AA + V_BB`, i.e. a threshold of half the sum,
+        // so a pair whose other starts sat below it used to pass and be ranked,
+        // and now reports the offending overlap in column 3 and raises. The
+        // new behavior is the honest one -- the inputs really are
+        // inconsistent -- but a screen that previously completed can now stop
+        // on such a row. See NUMERICS_POLICY section 4i, consequence 3.
+        best.tanimoto_shape = (den > 0.0f) ? (best.s_ab / den) : 0.0f;
     }
     if (census) ++census->pairs;
     return best;

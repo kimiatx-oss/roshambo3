@@ -7,6 +7,7 @@ Imports and backend discovery remain usable on other platforms.
 from __future__ import annotations
 
 import hashlib
+import os
 import platform
 import re
 import threading
@@ -16,10 +17,17 @@ from pathlib import Path
 import numpy as np
 
 from ..engine.config import FIELD_SPACING_BY_WIDTH
+from ..scores import N_SCORE_COLUMNS, PENALTY_OVERLAP
 from .spec import ColorPlacement, PoseSearch, UpdateRule
 
 _SOURCE = Path(__file__).with_name("_metal_src") / "kernels.metal"
+# The penalty field's kernels (doc/PENALTY_FIELD.md): appended to the source only
+# for a context created with ``penalty_kernels=True``, so a context without a
+# penalty compiles exactly the source it always did. UNVERIFIED on hardware.
+_PENALTY_SOURCE = Path(__file__).with_name("_metal_src") / "penalty.metal"
 _TEXTURE_BINDING_LIMIT = 128
+#: Bytes in one float32 score row.
+_ROW_BYTES = 4 * N_SCORE_COLUMNS
 
 
 _TOKEN = re.compile(r"\w+|[^\w\s]")
@@ -208,6 +216,9 @@ def _params(
     lrq,
     lrt,
     padding,
+    sim_wa=1.0,
+    sim_wb=1.0,
+    sim_wc=-1.0,
 ):
     return np.concatenate(
         (
@@ -231,6 +242,12 @@ def _params(
             ),
             np.asarray([mixing, lrq, lrt, padding], np.float32).view(np.uint32),
             _u(0),  # Pair-output offset for texture-batched optimizer launches.
+            # Similarity coefficients, appended so every field before them
+            # keeps its offset. This packing and `struct Params` in
+            # kernels.metal are one layout written twice; a field added to one
+            # and not the other is read as garbage rather than refused, so
+            # they change together.
+            np.asarray([sim_wa, sim_wb, sim_wc], np.float32).view(np.uint32),
         )
     )
 
@@ -256,6 +273,7 @@ class MetalContext:
         color_field_types=(1, 2),
         color_field_sampler="texture16",
         color_field_max_bytes=128 << 20,
+        penalty_kernels=False,
     ):
         if field_sampler not in ("manual", "texture16", "texture32"):
             raise ValueError("field_sampler must be manual, texture16, or texture32")
@@ -302,12 +320,21 @@ class MetalContext:
         ):
             raise ValueError("texture32 requires Apple GPU family 9 or newer")
         source = (
+            f"#define R3_N_SCORE_COLUMNS {N_SCORE_COLUMNS}\n"
+            f"#define R3_COL_PENALTY_OVERLAP {PENALTY_OVERLAP}\n"
             f"#define R3_METAL_FAST_SEARCH_EXP2 {int(self.fast_search_exp2)}\n"
             f"#define R3_METAL_TEXTURE_FIELDS {int(field_sampler != 'manual')}\n"
             f"#define R3_METAL_COLOR_TEXTURE_FIELDS {int(color_field_sampler != 'manual')}\n"
             + _wire_kernel_source(_SOURCE.read_text())
         )
         source = _color_kernel_source(source, planes)
+        # The penalty field's kernels, appended after everything else because they
+        # use kernels.metal's helpers; absent unless asked for, so a context
+        # without a penalty cannot be affected by them.
+        self.penalty_kernels = bool(penalty_kernels)
+        if self.penalty_kernels:
+            source += "\n" + _PENALTY_SOURCE.read_text()
+        self.penalty_state = {}
         self.native = extension().Context(device_id, source)
         self.native.profile_kernels = bool(profile_kernels)
         self.compile_s = time.perf_counter() - started
@@ -371,7 +398,8 @@ class MetalContext:
             else "metal::precise::exp2",
         )
 
-    def query(self, qc, qt, qn, r, h, params, spacing, padding):
+    def query(self, qc, qt, qn, r, h, params, spacing, padding,
+              penalty_rows=None, penalty_identity=None):
         digest = hashlib.sha256()
         for a in (qc, qt, qn, r, h):
             digest.update(str((a.shape, a.dtype)).encode())
@@ -432,9 +460,11 @@ class MetalContext:
                     64,
                 )
             )
-        grid_key = (float(spacing), float(padding))
+        # A penalty changes the merged lattice, so it is part of the key.
+        grid_key = (float(spacing), float(padding), penalty_identity)
         if grid_key not in self.grids:
             records = []
+            penalty_info = []
             offset = 0
             for row, n in enumerate(qn):
                 points = qc[row, : int(n), :3] * np.float32(0.77687365)
@@ -456,6 +486,30 @@ class MetalContext:
                     raise MemoryError(
                         "Metal field geometry exceeds supported addressing"
                     )
+                if penalty_rows is not None:
+                    # The penalty lattice is the master grid; the merged lattice
+                    # covers it and the query box (penalty.merged_lattice_geometry).
+                    from ..penalty import merged_lattice_geometry
+
+                    prow = penalty_rows[row]
+                    if not np.isclose(float(prow[1]), float(spacing), rtol=1e-6,
+                                      atol=0.0):
+                        # The record carries only the box spacing, so a lattice
+                        # at another spacing would put the wall in the wrong
+                        # place. CUDA and the CPU refuse this too.
+                        raise ValueError(
+                            f"penalty lattice spacing {float(prow[1])!r} does "
+                            f"not match the field spacing {float(spacing)!r}")
+                    pen_origin = np.asarray(prow[0], np.float64) * float(
+                        np.float32(0.77687365))
+                    pen_cells = np.array(prow[2].shape[::-1], np.int64) - 1
+                    m_origin, m_cells, m_off = merged_lattice_geometry(
+                        origin64, extents.astype(np.int64), pen_origin,
+                        pen_cells, delta64)
+                    origin64 = m_origin
+                    origin = origin64.astype(np.float32)
+                    extents = m_cells.astype(np.float64)
+                    penalty_info.append((prow, pen_origin, m_off, delta))
                 dims = extents.astype(np.uint64) + 1
                 size = int(dims[0]) * int(dims[1]) * int(dims[2])
                 if offset + size > 2**32 - 1:
@@ -473,6 +527,7 @@ class MetalContext:
             # Retain only one spacing at a time, bounding caches on varied corpora.
             self.grids.clear()
             self.textures.clear()
+            self.penalty_state.clear()
             meta = self.put("grid_metadata", np.array(records, np.uint32))
             field = self.buffer("grid_field", offset * 16)
             jobs.append(
@@ -484,6 +539,41 @@ class MetalContext:
                     128,
                 )
             )
+            if penalty_rows is not None:
+                if not self.penalty_kernels:
+                    raise ValueError(
+                        "this Metal context was created without penalty_kernels=True")
+                scale32 = np.float32(0.77687365)
+                pref32 = np.float32(20.5795288)
+                pen_records, node_chunks, node_offset = [], [], 0
+                for prow, pen_origin, m_off, delta in penalty_info:
+                    values = np.asarray(prow[2], np.float32)
+                    grads = np.asarray(prow[3], np.float32)
+                    nz, ny, nx = values.shape
+                    nodes = np.empty((values.size, 4), np.float32)
+                    nodes[:, 0] = values.reshape(-1) / pref32
+                    nodes[:, 1:] = grads.reshape(-1, 3) / (pref32 * scale32)
+                    node_chunks.append(nodes)
+                    pen_records.append(np.concatenate((
+                        np.r_[pen_origin.astype(np.float32), delta]
+                        .astype(np.float32).view(np.uint32),
+                        _u(nx, ny, nz, node_offset),
+                        _u(int(m_off[0]), int(m_off[1]), int(m_off[2]), 0))))
+                    node_offset += values.size
+                pen_meta = self.put("penalty_grid_metadata",
+                                    np.array(pen_records, np.uint32))
+                pen_nodes = self.put("penalty_nodes", np.concatenate(node_chunks))
+                mu = np.float32(penalty_rows[0][4])
+                jobs.append(
+                    (
+                        "merge_penalty",
+                        [meta, field, pen_meta, pen_nodes],
+                        _u(int(mu.view(np.uint32)), len(qn)),
+                        node_offset,
+                        128,
+                    )
+                )
+                self.penalty_state[grid_key] = (pen_meta, pen_nodes, mu)
             if self.field_sampler != "manual":
                 texture_error = self.put("texture_error", _u(0))
                 for row, record in enumerate(records):
@@ -635,6 +725,7 @@ def create_context(
     color_field_types=(1, 2),
     color_field_sampler="texture16",
     color_field_max_bytes=128 << 20,
+    penalty_kernels=False,
 ):
     return MetalContext(
         device_id,
@@ -649,7 +740,30 @@ def create_context(
         color_field_types=color_field_types,
         color_field_sampler=color_field_sampler,
         color_field_max_bytes=color_field_max_bytes,
+        penalty_kernels=penalty_kernels,
     )
+
+
+#: The penalty field's Metal kernels were written on Linux and have never been
+#: compiled or run on an Apple GPU (doc/PENALTY_FIELD.md, section 7). A wrong
+#: score is the failure that matters, so the path is off unless this variable
+#: is "1": set it to run tests/test_penalty_metal.py on a Mac, and to use the
+#: path once that has passed.
+UNVERIFIED_PENALTY_ENV = "ROSHAMBO3_ALLOW_UNVERIFIED_METAL_PENALTY"
+
+
+def _require_penalty_opt_in():
+    if os.environ.get(UNVERIFIED_PENALTY_ENV) != "1":
+        raise NotImplementedError(
+            "ScreenConfig.penalty on Metal is implemented but has not been "
+            "validated on Apple hardware; set "
+            f"{UNVERIFIED_PENALTY_ENV}=1 to use it anyway (see "
+            "doc/PENALTY_FIELD.md section 7)")
+
+
+#: The engine calls this before it compiles the penalty shader, so an unvalidated
+#: path is refused by name first.
+require_penalty_opt_in = _require_penalty_opt_in
 
 
 def screen_args(config, width, shape_width, color_offset, **unused):
@@ -674,6 +788,13 @@ def screen_args(config, width, shape_width, color_offset, **unused):
         "budget_override",
         "color_field_min_sources",
         "color_field_spacing_a",
+        # `supported` and the dict returned below are TWO lists that must change
+        # together: whitelisting a name here without forwarding it there would
+        # accept the setting and then drop it, so a Tversky screen would be
+        # scored as a Tanimoto and labelled Tversky. Both names appear in both.
+        "similarity",
+        "tversky_weight",
+        "penalty",
     }
     for item in fields(config):
         if item.name not in supported and getattr(config, item.name) != getattr(
@@ -684,6 +805,8 @@ def screen_args(config, width, shape_width, color_offset, **unused):
             )
     if PoseSearch(config.pose_search) != PoseSearch.FIELD:
         raise NotImplementedError("Metal supports pose_search=FIELD")
+    if config.penalty is not None and config.penalty.active:
+        _require_penalty_opt_in()
     if UpdateRule(config.update_rule) != UpdateRule.ADAGRAD_EXP:
         raise NotImplementedError("Metal supports update_rule=ADAGRAD_EXP")
     # Use the public width policy, independent of color padding.
@@ -707,7 +830,10 @@ def screen_args(config, width, shape_width, color_offset, **unused):
         field_pad_a=config.field_pad_a,
         update_rule=config.update_rule,
         color_placement=config.color_placement,
+        similarity=config.similarity,
+        tversky_weight=config.tversky_weight,
         library_color_offset=color_offset if config.color else 0,
+        **({"penalty": config.penalty} if config.penalty is not None else {}),
         **(
             dict(
                 color_field_min_sources=config.color_field_min_sources,
@@ -858,6 +984,8 @@ def score_pairs(
     pose_search=PoseSearch.FIELD,
     color=False,
     mixing=0.0,
+    similarity="tanimoto",
+    tversky_weight=None,
     steps=25,
     lr_q=0.1,
     lr_t=0.4,
@@ -878,8 +1006,14 @@ def score_pairs(
     poses=None,
     check_self_overlap_bound=False,
     call_stats=None,
+    penalty=None,
     **unsupported,
 ):
+    # ``penalty``: a roshambo3.penalty.PenaltySpec (doc/PENALTY_FIELD.md). The
+    # penalty lattice is merged into the query field on the device and the
+    # reported shape columns are rewritten by `penalty_post`. UNVERIFIED on
+    # hardware (written on Linux). A caller-supplied context must have been
+    # created with ``penalty_kernels=True``.
     if unsupported:
         raise NotImplementedError(
             "Unsupported Metal controls: " + ", ".join(sorted(unsupported))
@@ -898,6 +1032,10 @@ def score_pairs(
         raise ValueError("invalid start mode or steps")
     if not 0 <= mixing <= 1 or not color and mixing != 0:
         raise ValueError("mixing must be in [0,1] and zero for shape-only")
+    from .. import similarity as _similarity
+    _similarity.validate(similarity, tversky_weight)
+    _sim_wa, _sim_wb, _sim_wc = _similarity.coefficients(similarity,
+                                                         tversky_weight)
     if not all(
         np.isfinite(x) and x > 0 for x in (lr_q, lr_t, field_spacing_a, field_pad_a)
     ):
@@ -925,15 +1063,26 @@ def score_pairs(
     n_pairs = len(q) * len(counts) if dense else len(pq)
     if out is not None and (
         out.dtype != np.float32
-        or out.shape != (n_pairs, 20)
+        or out.shape != (n_pairs, N_SCORE_COLUMNS)
         or not out.flags.c_contiguous
         or not out.flags.writeable
     ):
-        raise ValueError("out must be writable contiguous float32 [pairs,20]")
+        raise ValueError(
+            f"out must be writable contiguous float32 [pairs,{N_SCORE_COLUMNS}]")
     if not n_pairs:
-        return np.empty((0, 20), np.float32) if out is None else out
+        return np.empty((0, N_SCORE_COLUMNS), np.float32) if out is None else out
+    if penalty is not None and not penalty.active:
+        penalty = None                       # mu = 0 is the baseline exactly
+    if penalty is not None:
+        _require_penalty_opt_in()
+    if penalty is not None and poses is not None:
+        raise NotImplementedError(
+            "a penalty field is not supported with fixed-pose replay (poses=)")
     owned = context is None
-    ctx = context or create_context(device_id)
+    ctx = context or create_context(device_id, penalty_kernels=penalty is not None)
+    if penalty is not None and not getattr(ctx, "penalty_kernels", False):
+        raise ValueError(
+            "a penalty needs a Metal context created with penalty_kernels=True")
     try:
         with ctx.lock:
             ctx.last_optimizer_dispatches = []
@@ -959,6 +1108,9 @@ def score_pairs(
                 lr_q,
                 lr_t,
                 field_pad_a,
+                _sim_wa,
+                _sim_wb,
+                _sim_wc,
             )
             # Both width and height define interaction eligibility. Standard
             # queries store nonzero off-diagonal widths with zero heights.
@@ -967,8 +1119,12 @@ def score_pairs(
             )
             np.fill_diagonal(offdiag, False)
             params[13] = int(not np.any(offdiag))
+            penalty_rows = (None if penalty is None else
+                            penalty.native_rows(q, qn, field_spacing_a))
+            penalty_identity = None if penalty is None else penalty.identity
             grid, field = ctx.query(
-                q, qt, qn.astype(np.uint32), r, h, params, field_spacing_a, field_pad_a
+                q, qt, qn.astype(np.uint32), r, h, params, field_spacing_a, field_pad_a,
+                penalty_rows=penalty_rows, penalty_identity=penalty_identity,
             )
             minimum = (
                 ctx.color_field_min_sources
@@ -1005,7 +1161,7 @@ def score_pairs(
                 pqu = ctx.put("pairs_q", pq)
                 pbu = ctx.put("pairs_b", pb)
             bs = ctx.buffer("library_self", len(counts) * 8)
-            output = ctx.buffer("scores", n_pairs * 80)
+            output = ctx.buffer("scores", n_pairs * _ROW_BYTES)
             jobs = ([("dense_pairs", [pqu, pbu], _u(len(q), len(counts)), n_pairs, 128)]
                     if dense else [])
             jobs += [
@@ -1088,9 +1244,31 @@ def score_pairs(
                         128,
                     )
                 )
+            if penalty is not None:
+                # After the search, before anything reads the rows (the check, the
+                # self-overlap bound, the device top-K): rewrite the shape columns
+                # the penalty changes and write the penalty column.
+                pen_meta, pen_nodes, mu = ctx.penalty_state[
+                    (float(field_spacing_a), float(field_pad_a), penalty_identity)]
+                # `PenaltyPostParams` is `Params` followed by `mu`, so the post words
+                # are ALL of `params` and then mu: a slice here that stops short of
+                # the end of `Params` reads mu from inside it (it did, once, when
+                # the similarity coefficients were appended to `Params`).
+                post = np.concatenate((params, mu.reshape(1).view(np.uint32)))
+                post[9] = n_pairs
+                post[20] = 0
+                jobs.append(
+                    (
+                        "penalty_post",
+                        [pqu, pbu, lb, cnt, pen_meta, pen_nodes, output],
+                        post,
+                        n_pairs * 4,
+                        128,
+                    )
+                )
             error = ctx.put("error", _u(0))
             jobs.append(
-                ("check_scores", [output, error], _u(n_pairs * 20), n_pairs * 20, 128)
+                ("check_scores", [output, error], _u(n_pairs * N_SCORE_COLUMNS), n_pairs * N_SCORE_COLUMNS, 128)
             )
             # Self-overlap bound: opt-in, and nothing is dispatched when off.
             # UNVERIFIED: written on Linux, never compiled or run on Metal.
@@ -1134,7 +1312,7 @@ def score_pairs(
                     )
                 topk.ingest(output, pq, pb, len(counts), int(gid_base))
                 return None
-            values = output.read(np.dtype("float32"), [n_pairs, 20])
+            values = output.read(np.dtype("float32"), [n_pairs, N_SCORE_COLUMNS])
             if out is not None:
                 out[:] = values
                 return out
@@ -1155,7 +1333,7 @@ class MetalTopK:
     wants_dense = False
 
     def __init__(self, k, level, rank_col, context):
-        if int(k) != k or k <= 0 or rank_col not in range(20):
+        if int(k) != k or k <= 0 or rank_col not in range(N_SCORE_COLUMNS):
             raise ValueError("invalid K or ranking column")
         self.k, self.rank_col, self.context = int(k), int(rank_col), context
         self.device_level = level
@@ -1211,10 +1389,10 @@ class MetalTopK:
             old = self.states[qi]
             oldn = old[0] if old else 0
             n = nlib + oldn
-            joined = ctx.buffer("joined_scores", n * 80)
+            joined = ctx.buffer("joined_scores", n * _ROW_BYTES)
             ids = ctx.buffer("joined_ids", n * 8)
             mids = ctx.buffer("joined_mids", n * 8)
-            dummy = ctx.buffer("empty", 80)
+            dummy = ctx.buffer("empty", _ROW_BYTES)
             oldbufs = list(old[1:]) if old else [dummy] * 3
             jobs = [
                 (
@@ -1254,7 +1432,7 @@ class MetalTopK:
                     )
             keep = min(self.k, n)
             # Allocate fresh retained state: the old buffers remain inputs to join.
-            selected = ctx.native.allocate(keep * 80)
+            selected = ctx.native.allocate(keep * _ROW_BYTES)
             selectedids = ctx.native.allocate(keep * 8)
             selectedmids = ctx.native.allocate(keep * 8)
             jobs.append(
@@ -1276,10 +1454,10 @@ class MetalTopK:
         results = []
         for state in self.states:
             if state is None:
-                results.append((np.empty((0, 20), np.float32), np.empty(0, np.int64)))
+                results.append((np.empty((0, N_SCORE_COLUMNS), np.float32), np.empty(0, np.int64)))
                 continue
             n, scores, ids, _ = state
-            rows = scores.read(np.dtype("float32"), [n, 20])
+            rows = scores.read(np.dtype("float32"), [n, N_SCORE_COLUMNS])
             gids = ids.read(np.dtype("int64"), [n])
             valid = np.isfinite(rows[:, self.rank_col])
             results.append((rows[valid], gids[valid]))

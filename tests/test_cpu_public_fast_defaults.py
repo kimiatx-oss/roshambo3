@@ -10,6 +10,7 @@ from roshambo3.engine import CPUWorkerOptions, Engine, ScreenConfig, ScreenStats
 from roshambo3.engine import config as config_module
 from tests.codec_fixtures import make_codec_fixture
 from tests.test_cpu_worker_owned_scan import _query_set
+from roshambo3.scores import N_SCORE_COLUMNS
 
 
 @pytest.mark.parametrize("mode", ["shape", "rescore", "combo"])
@@ -114,7 +115,7 @@ def test_unsupported_implicit_config_preserves_ordinary_route(tmp_path, monkeypa
     observed = []
     def ordinary(source, queries, config, sink, **kwargs):
         observed.append(config.cpu_worker)
-        return ScreenStats(), [(np.zeros((0, 20), np.float32), np.zeros(0, np.int64))]
+        return ScreenStats(), [(np.zeros((0, N_SCORE_COLUMNS), np.float32), np.zeros(0, np.int64))]
     monkeypatch.setattr(engine, "run", ordinary)
     try:
         screen(query, fx.corpus, backend="cpu", workers=1, engine=engine,
@@ -132,7 +133,7 @@ def test_unsupported_implicit_engine_preserves_ordinary_route(tmp_path, monkeypa
     observed = []
     def ordinary(source, queries, config, sink, **kwargs):
         observed.append(config.cpu_worker)
-        return ScreenStats(), [(np.zeros((0, 20), np.float32), np.zeros(0, np.int64))]
+        return ScreenStats(), [(np.zeros((0, N_SCORE_COLUMNS), np.float32), np.zeros(0, np.int64))]
     monkeypatch.setattr(engine, "run", ordinary)
     try:
         screen(query, fx.corpus, backend="cpu", workers=1, engine=engine,

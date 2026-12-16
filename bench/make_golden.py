@@ -35,6 +35,8 @@ import sys
 
 import numpy as np
 
+from roshambo3.scores import PENALTY_OVERLAP, widen_baseline
+
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 GOLDEN = REPO_ROOT / "tests" / "data" / "golden_scores.npz"
 
@@ -186,7 +188,10 @@ def main() -> int:
         ref = np.load(GOLDEN)
         rc = 0
         for name, v in got.items():
-            same = np.array_equal(ref[name], v)
+            want = ref[name]
+            if want.shape[1] == PENALTY_OVERLAP:   # pinned before that column
+                want = widen_baseline(want)
+            same = np.array_equal(want, v)
             print(f"{name:<9} -> {'BIT-IDENTICAL' if same else 'DIFFERS'}")
             rc |= 0 if same else 1
         return rc

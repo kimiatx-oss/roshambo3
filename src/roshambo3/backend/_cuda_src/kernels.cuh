@@ -25,6 +25,8 @@
 #include <stdexcept>
 #include <string>
 
+#include "../score_layout.h"
+
 #define CUDA_CHECK_ERROR(err) \
     do { \
         cudaError_t cudaErr = (err); \
@@ -640,6 +642,9 @@ void optimize_pairs_analytic(
         const float * rmat, const float * pmat, int N_features,
         float * scores, bool optim_color, float lr_q, float lr_t, int nsteps, float mixing_param,
         int start_mode, int device_id, bool legacy_combo_gradient,
+        // Similarity coefficients; see roshambo3.similarity. Defaults are the
+        // shipped Tanimoto, whose literal expression the kernels preserve.
+        float sim_wa, float sim_wb, float sim_wc,
         const float * va_all, const float * vb_all,
         int tile_mode, bool qvec, int stage_w, bool stage_i16, bool xhoist, float cut2,
         bool now, bool stage_p3, int opt_mode = 0,
@@ -762,6 +767,22 @@ void build_query_color_field(const float * molA_dev, int i0, int i1, int NmolA,
                          FieldGeometry G, float fac, void * out_nodes_dev,
                          int device_id);
 
+// The penalty field (doc/PENALTY_FIELD.md). A penalty lattice W >= 0 is merged
+// into the query's shape field node by node, so the pose search reads ONE
+// texture and no kernel arithmetic changes. The penalty lattice is the master
+// grid: `plan_field_lattice_penalized` returns the merged geometry (the penalty
+// lattice's node positions, extended by whole cells to cover `box`, the query's
+// own padded box from `plan_field_lattice`) and the penalty origin's node index
+// in it (`off`). `pen_nodes_dev` is the penalty lattice in the reduced frame,
+// float4 [W/PREF, d/du (W/PREF)] per node, in geometry `GP`; `mu` scales it.
+// The subtraction is fp32, before the half rounding.
+FieldGeometry plan_field_lattice_penalized(const FieldGeometry & box,
+                                           const FieldGeometry & pen, int off[3]);
+void build_query_field_penalized(const float * molA_dev, int n_real, int NmolA,
+                                 FieldGeometry G, const float4 * pen_nodes_dev,
+                                 FieldGeometry GP, const int off[3], float mu,
+                                 void * out_nodes_dev, int device_id);
+
 // The production grid kernel. Same work-item contract as
 // optimize_pairs_analytic, except that a work item owns
 // `COMBO_NTHREADS / (4 * start_groups_per_row)` output rows:
@@ -835,6 +856,7 @@ void optimize_pairs_field(
         const int * molA_types,
         const float * rmat, const float * pmat, int N_features,
         float mixing_param, bool legacy_combo_gradient, int color_mode,
+        float sim_wa, float sim_wb, float sim_wc,
         const QueryField * color_grids,
         // The lane layout and the register budget, both runtime so they can
         // be swept.
@@ -872,7 +894,16 @@ void optimize_pairs_field(
         // cell is not instantiated is refused by the dispatch ladder's throw
         // rather than silently run at the other layout. See ROSHAMBO3_BTILE.
         int tile_mode = 1, int * winning_starts = nullptr,
-        float * start_objectives = nullptr);
+        float * start_objectives = nullptr,
+        // The penalty field (doc/PENALTY_FIELD.md). `pen_grids` is null for none,
+        // else `n_q` QueryFields on the device, one per query and each in its own
+        // geometry; `tex` holds a device pointer to the lattice's float32 nodes
+        // [W/PREF, d/du (W/PREF)] in the reduced frame (software-sampled, not a
+        // texture object); `pen_mu` weights them. The SEARCH reads only `grids_dev`,
+        // which already carries the merge (`build_query_field_penalized`); these
+        // are for the exact overlap reported at the winner. Supported on the
+        // default dispatch cells only, and not together with start metadata.
+        const QueryField * pen_grids = nullptr, float pen_mu = 0.0f);
 
 // wrapper functions for the testing framework
 void test_overlap_gpu(const float * molAs, int NmolA, long nA,

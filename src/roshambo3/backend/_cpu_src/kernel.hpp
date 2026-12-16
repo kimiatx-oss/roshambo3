@@ -52,6 +52,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "../score_layout.h"
 #include "simd.hpp"
 
 namespace r3 {
@@ -68,7 +69,7 @@ constexpr float MINUS_2LN2 = -1.38629436f;      // d/dx exp2(-x) carries -2 ln2
 
 //: The number of score columns a row carries. Must equal
 //: roshambo3.scores.N_SCORE_COLUMNS.
-constexpr int N_SCORE_COLUMNS = 20;
+constexpr int N_SCORE_COLUMNS = R3_N_SCORE_COLUMNS;
 
 //: Signed-permutation tolerance, matching ROSHAMBO3_SIGNED_PERM_TOL in
 //: ../_cuda_src/kernels.cu. A 1-degree turn misses by 0.0175, so this admits

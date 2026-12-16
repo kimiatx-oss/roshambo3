@@ -12,6 +12,7 @@
 #include <memory>
 #include <vector>
 
+#include "penalty_lattice.hpp"
 #include "shape_evaluator.hpp"
 
 namespace pybind11 {
@@ -51,10 +52,16 @@ using PreparedShapeEvaluatorSetHandle =
 
 // `query_reduced` is `[query_count][query_capacity][3]`, already scaled by
 // COORD_SCALE; `query_atoms[row]` is that row's real atom count (<= capacity).
-PreparedShapeEvaluatorSetHandle
-prepare_shape_evaluator_set(const float* query_reduced, int query_capacity,
-                            const int32_t* query_atoms, size_t query_count,
-                            const ShapeEvaluatorConfig& config);
+//
+// `penalties`, when given, has one entry per query row (a null entry means
+// that row carries no penalty). A field evaluator merges its row's lattice
+// into its query field (doc/PENALTY_FIELD.md); an analytic backend, which has
+// no lattice to merge into, refuses any non-null entry.
+PreparedShapeEvaluatorSetHandle prepare_shape_evaluator_set(
+    const float* query_reduced, int query_capacity, const int32_t* query_atoms,
+    size_t query_count, const ShapeEvaluatorConfig& config,
+    const std::vector<std::shared_ptr<const ShapePenaltyInput>>* penalties =
+        nullptr);
 
 void bind_shape_combo_api(pybind11::module_& module);
 

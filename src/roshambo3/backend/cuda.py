@@ -22,6 +22,7 @@ from ..layout import (BTILE, MAX_FEATURES, check_interaction_matrices,
                       library_counts_u8)
 from ..numerics import assert_arithmetic_pinned, check_interaction_matrix
 from .. import scores as _scores
+from .. import similarity as _similarity
 from ..scores import N_SCORE_COLUMNS
 
 
@@ -92,6 +93,8 @@ def score_pairs(
     pose_search: PoseSearch = PoseSearch.FIELD,
     color: bool = False,
     mixing: float = 0.0,
+    similarity: str = "tanimoto",
+    tversky_weight: Optional[float] = None,
     steps: int = 25,
     lr_q: float = 0.1,
     lr_t: float = 0.4,
@@ -128,8 +131,16 @@ def score_pairs(
     call_stats: Optional[dict] = None,
     winning_starts: Optional[np.ndarray] = None,
     start_objectives: Optional[np.ndarray] = None,
+    penalty=None,
 ) -> Optional[np.ndarray]:
     """Score (query row, library row) pairs on one device.
+
+    ``penalty`` is a :class:`roshambo3.penalty.PenaltySpec` (or None): a
+    repulsive term on the shape channel, merged into the query field so the
+    search sees it and subtracted from the exact shape overlap at the winning
+    pose (``doc/PENALTY_FIELD.md``). It needs ``PoseSearch.FIELD`` and the
+    default dispatch cells (the analytic search has no lattice to merge into);
+    ``mu = 0`` is the baseline and launches the ordinary kernels.
 
     ``pair_query_row`` and ``pair_library_row`` are the pair list. Both
     ``None`` means a **dense** launch: every query against every library row,
@@ -139,7 +150,7 @@ def score_pairs(
     An explicit pair list is the sparse form and is read as given. The two
     forms score the same pairs bit-identically.
 
-    Returns the ``[n_pairs, 20]`` score block, or ``None`` when ``topk`` is
+    Returns the ``[n_pairs, N_SCORE_COLUMNS]`` score block, or ``None`` when ``topk`` is
     given -- in that case the dense block never leaves the device and there is
     nothing to return.
 
@@ -699,13 +710,37 @@ def score_pairs(
         # Not zeroed: the copy back overwrites every row the kernel owns.
         v = np.empty((n_pairs, N_SCORE_COLUMNS), dtype=np.float32)
 
+    penalty_rows = None
+    if penalty is not None and penalty.active:
+        if PoseSearch(pose_search) is not PoseSearch.FIELD:
+            raise ValueError(
+                "a penalty field requires PoseSearch.FIELD; the analytic search "
+                "has no lattice to merge it into")
+        if UpdateRule(update_rule) is not UpdateRule.ADAGRAD_EXP:
+            # Refused here, before anything is allocated: the native dispatch
+            # only instantiates the default update rule with a penalty, and
+            # would otherwise refuse after its buffers were already built.
+            raise ValueError(
+                "a penalty field supports only the default ADAGRAD_EXP update "
+                f"rule, got {UpdateRule(update_rule).name}")
+        penalty_rows = penalty.native_rows(qc, qn, field_spacing_a,
+                                           half_field=True)
     stats = (np.zeros(len(_CALL_STATS_FIELDS), dtype=np.int64)
              if call_stats is not None else None)
+    # Which similarity the reported ratio is. Validated here rather than at the
+    # kernel so a bad name or weight has a reason attached. Color and
+    # combination honour it too.
+    _similarity.validate(similarity, tversky_weight)
+    # Color and combination honour the similarity on this backend too.
+    _sim_wa, _sim_wb, _sim_wc = _similarity.coefficients(similarity,
+                                                         tversky_weight)
+
     ext.optimize_pairs(
         qc, qt, qn, tc, tcnt, rmat, pmat,
         None if dense else pq, None if dense else pt, v,
         optim_color=bool(color),
         mixing_param=float(mixing),
+        sim_wa=float(_sim_wa), sim_wb=float(_sim_wb), sim_wc=float(_sim_wc),
         lr_q=float(lr_q), lr_t=float(lr_t), nsteps=int(steps),
         start_mode=int(start_mode),
         pose_search=int(pose_search),
@@ -744,6 +779,7 @@ def score_pairs(
         self_overlap_bound_margin=_scores.self_overlap_bound_margin(
             _scores.ROUTE_RECOMPUTE),
         call_stats=stats,
+        penalty=penalty_rows,
         **metadata,
     )
     if call_stats is not None:

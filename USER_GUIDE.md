@@ -276,6 +276,95 @@ rescore with analytic search on CPU/CUDA and field search on Metal. Its
 default mixing weight is 0. `--analytic` selects analytic pose search on
 CPU/CUDA. Neither option can be combined with `--mode`.
 
+### Choosing a similarity
+
+Every score defaults to the Tanimoto, `C / (A + B - C)`, where `C` is the cross
+overlap and `A` and `B` are the query and library self-overlaps. A Tversky
+similarity weights the two self-overlaps separately:
+
+```text
+T = C / (X * A + (1 - X) * B)
+```
+
+`X` is the **query** weight, from 0 to 1. At `X = 1` the score is `C / A`, the
+fraction of the query covered by the library molecule. That is the setting for
+a small fragment or substructure query against larger molecules, which the
+Tanimoto penalizes because the library molecule dominates its denominator. At
+`X = 0` the score is `C / B`, and `X = 0.5` is the Dice coefficient.
+
+```bash
+roshambo3 screen fragment.sdf corpus-color --backend cpu --mode combo \
+    --similarity tversky --tversky-weight 1.0 -o hits.csv
+```
+
+```python
+config = ScreenConfig(similarity="tversky", tversky_weight=1.0)
+```
+
+It applies to the shape, color and combination scores, with the same `X` for
+both channels. `ScreenConfig` refuses a Tversky without a weight, a weight
+outside `[0, 1]`, and a weight given with the Tanimoto, when the configuration
+is built rather than partway through a scan.
+
+What differs from the Tanimoto:
+
+* **Scores are not bounded by 1**, except at `X = 0.5`. For consistent inputs
+  the ceiling is `1 / (2 * sqrt(X * (1 - X)))`: 1.67 at `X = 0.1`, and unbounded
+  at `X = 0` and `X = 1`. A value above 1 is not an error; a small query lying
+  inside a larger molecule can have `C > A`. Thresholds chosen for the Tanimoto
+  do not carry over.
+* **Pose.** In shape and rescore modes the similarity changes only the reported
+  ratio and the ranking; the pose is the one the Tanimoto would have chosen. In
+  combo mode the similarity is part of the search objective, so poses can
+  differ from the Tanimoto's.
+* **`mixing`** keeps its meaning, but each channel's attainable range depends on
+  that channel's own `A / B` ratio. That is already true of the Tanimoto and is
+  wider under a Tversky, so the weight may need retuning for a different `X`.
+* **Labels.** Hits and `ScreenResult.to_table()` carry `similarity` and
+  `tversky_weight`. The score columns keep their historical `tanimoto_*` names,
+  because those names are the row layout; on a Tversky run they hold Tversky
+  values. Results ranked under different similarities cannot be merged, and
+  `TopK.merge_sinks` refuses to.
+* **Re-reading a stored row.** Under shape-only and `--mode rescore`, columns
+  3 to 8 do not depend on the similarity, so a saved row can be re-scored under another `X` with
+  `C / (X * A + (1 - X) * B)` from columns 3, 5 and 6. A top-K list cannot be
+  re-ranked that way, because it was cut under the original similarity.
+
+Metal implements the same similarities in its shader. That implementation is
+new and experimental: it has not yet been run on Apple hardware.
+
+A [penalty field](#penalty-fields) composes with either similarity; see
+[Similarity and penalty together](#similarity-and-penalty-together) for what the
+two mean in combination and which routes support which.
+
+#### Placing a fragment with color
+
+For a small fragment the shape landscape can be flat: it fits equally well in
+several places inside a larger molecule, and the shape objective has nothing to
+say about which is right. Shape-only search, and `--mode rescore` whose pose is
+the shape-only pose, then place it unreliably. `--mode combo` puts color in the
+search objective, so a pharmacophore can choose.
+
+In a synthetic test (`tests/fragment_cases.py`: a ring with one feature against
+a two-ring molecule carrying that feature on one end, 2.5 A of required
+translation), combo recovered the pharmacophore-aligned placement for at least
+95% of 32 library variants on CPU and CUDA (every variant in exploratory runs),
+where shape-only recovered between 16% and 36% at the test's settings (9% to
+66% across the wider arm, step and start counts tried). That recovery comes
+from color being in the gradient; it is expected to hold for the Tanimoto too,
+and the test checks both. What a Tversky changes is the score: the same
+recovered pose reads about 0.5 under the Tanimoto and about 1.0 under `X = 1`,
+which is what lets a screen retrieve a fragment at all.
+
+This is a toy with one feature type, and it establishes the mechanism, not a
+hit rate. It also shows a limit. Recovery falls when the library must travel far
+to reach the right placement. `bench/fragment_capture_range.py` reproduces the
+sweep (CPU, symmetric arm, `X = 1`, 32 variants): 100% at 2.5 A of required
+translation, 84% at 3.5 A, 41% to 53% at 4.5 to 5.5 A, and, at 6.5 A and
+beyond, 56% with 100 or more steps and far less with 25. Extra steps do not
+help below 6.5 A. Treat those numbers as the shape of the falloff in this toy,
+not as a distance rule for real molecules.
+
 ### Field and analytic search
 
 Field search samples a precomputed query field to optimize the pose, then
@@ -287,6 +376,119 @@ from `roshambo3.backend`. Metal supports field search only.
 The two search methods can select different poses, scores, and rankings.
 Analytic final scoring removes field approximation from the reported value
 at the selected pose; it does not make the search methods equivalent.
+
+### Penalty fields
+
+A penalty field adds a repulsive term to the shape channel, for example a steric
+wall around a receptor. It is a non-negative function on a lattice in the
+query's frame; the shape overlap becomes `V_AB - mu * sum_j W(x_j)` over the
+library atoms, and columns 1 and 3 report the penalized values with the
+subtracted volume in column 20.
+
+```python
+from roshambo3.engine import ScreenConfig
+from roshambo3.penalty import HingeWall, PenaltySpec, load_receptor
+
+receptor = load_receptor("pocket.pdb")       # in the ligands' input frame
+spec = PenaltySpec.for_receptor(HingeWall, receptor, queries, mu=8.0)
+config = ScreenConfig(penalty=spec)
+```
+
+The receptor and the query ligands must share a frame before preparation (for
+example the crystal or docking frame). `queries` remembers each query's
+preparation transform, so `for_receptor` places the wall correctly for every
+query. `mu` is a dimensionless multiplier on the wall; calibrate it against column 20, which reports the volume the wall removed.
+`GaussianWall` is the other producer; both take a receptor or raw coordinates.
+There is no command-line option for this yet; it is set through `ScreenConfig`.
+
+[`examples/penalty_litpcba.py`](examples/penalty_litpcba.py) is a complete worked
+example on a public target: a LIT-PCBA template ligand as the query and its own
+protein as the wall, a library embedded and prepared from the target's SMILES,
+and a sweep over `mu` that reports the wall volume of the top hits and the
+enrichment.
+
+The wall only reaches `pad_a` (12 Å by default, tapering over its last 4 Å) past
+each query's bounding box, and is zero beyond. If the library holds molecules
+much larger than the query, set `pad_a` so that `pad_a - taper_a` covers how far
+their atoms can sit from the query box (roughly the library's largest distance
+from a molecule's centroid, less the query's half-size, plus a few Å), for
+example `PenaltySpec.for_receptor(HingeWall, receptor, queries, mu=8.0,
+pad_a=20.0)`. Nothing scans the library to choose this for you; see
+[doc/PENALTY_FIELD.md](doc/PENALTY_FIELD.md) section 8.
+
+It works with field search on the CPU worker route and on CUDA, and on Metal
+(implemented but not yet validated on Apple hardware, so it needs
+`ROSHAMBO3_ALLOW_UNVERIFIED_METAL_PENALTY=1`), and is refused by name
+elsewhere (analytic search, the ordinary CPU route). `mu = 0` or
+no penalty is the unpenalized screen exactly. The penalized similarity is not a
+normalized one: it can be negative. See
+[doc/PENALTY_FIELD.md](doc/PENALTY_FIELD.md) for the definition, units,
+frames and backend behavior, and
+[Similarity and penalty together](#similarity-and-penalty-together) for how it
+combines with a Tversky.
+
+### Similarity and penalty together
+
+The two features are independent and compose: `ScreenConfig(similarity="tversky",
+tversky_weight=1.0, penalty=spec)` scores with a wall and reports a Tversky.
+
+**What the numbers mean.** The penalty is subtracted from the cross overlap only
+(`V' = V - mu * E`), and the reported ratio is then the requested similarity
+applied to `V'`, with the self-overlaps untouched:
+
+```text
+Tanimoto   V' / (A + B - V')          the wall shrinks the numerator AND grows the denominator
+Tversky    V' / (X*A + (1-X)*B)       the wall shrinks the numerator only
+```
+
+The wall belongs to the library atoms (it is their overlap with the receptor),
+so `X` does not weight it; `X` changes what it is measured against. At `X = 1`
+a clash costs the same score whatever the library molecule's size; at `X = 0` it
+costs the fraction of the molecule that clashes. Consequences to plan for:
+
+* **`mu` is not portable between similarities, or between values of `X`.**
+  Recalibrate it against column 20 (the volume the wall removed, identical under
+  every similarity).
+* **Scores can be very negative** under a Tversky with a wall, and are not
+  bounded below by -1 as a penalized Tanimoto is.
+* **In shape and rescore modes the search is the same under either similarity**
+  (the wall is in the field the search samples, and both ratios increase in `V'`
+  at fixed self-overlaps), so the pose, the winning start and columns 3 to 20 are
+  bit-identical across similarities and only columns 0 to 2 differ. **In combo
+  mode this does not hold**: the similarity is part of the objective, so poses
+  differ, and the wall's pull relative to color changes with the similarity.
+  `mixing` needs retuning along with `mu`.
+* A saved row can be re-read under another `X` from columns 3, 5 and 6 (column 3
+  is already the penalized overlap), but a top-K list cannot be re-ranked.
+
+**Provenance.** `Engine.run` records both on the sink; `TopK.merge_sinks`
+refuses sinks scored under different similarities or different penalties;
+`QueryHits` carries `similarity`, `tversky_weight` and `penalty`; and
+`to_table()` / the CLI's CSV carry the similarity (and the `penalty` column when
+a wall was used).
+
+**What works where.** "Yes" is exercised by the test suite on the platforms that
+have it; "refused" means the request raises by name rather than running without
+the feature.
+
+| route | Tversky (shape, rescore, combo) | penalty (shape, rescore, combo) | both |
+|---|---|---|---|
+| CPU, ordinary route (`Engine(backend="cpu")`, `api.screen` default on CPU) | yes | **refused** | n/a |
+| CPU worker route (`cpu_worker=CPUWorkerOptions(...)`) | yes | yes | yes |
+| CUDA, field search | yes | yes (default dispatch only; other configurations refused by name) | yes |
+| CUDA, analytic search | yes | **refused** | n/a |
+| Metal (field search only) | implemented, **not run on Apple hardware** | implemented, **not run**; needs `ROSHAMBO3_ALLOW_UNVERIFIED_METAL_PENALTY=1` | not run |
+
+Also: `legacy_combo_gradient` (ROSHAMBO2's equal channel weights) is refused with
+a Tversky. The molecule-level reducers (`level="molecule"`) work with both on
+the CPU worker route and on CUDA. On CUDA the penalty is also refused with a
+non-default update rule and with search diagnostics (`winning_starts`,
+`start_objectives`); on Metal, with fixed-pose replay.
+
+**Not exposed yet.** The command line has `--similarity` and `--tversky-weight`
+but no penalty option (a wall is built from a receptor in Python and passed in
+`ScreenConfig`). The web application exposes neither: its screens are always
+Tanimoto without a wall, and say so (the labels default to that).
 
 ### CPU resources and engine reuse
 
@@ -386,9 +588,9 @@ dense = r3.score_matrix("query.sdf", corpus, backend="cpu")
 dense.scores[0, 0]     # First query against conformer dense.gids[0]
 ```
 
-The array has shape `[n_queries, n_conformers, 20]` with float32 elements.
-Each pair requires 80 bytes; eight queries against one million conformers
-require 640 MB for scores alone. The default size guard is 4 GiB, adjustable
+The array has shape `[n_queries, n_conformers, 21]` with float32 elements.
+Each pair requires 84 bytes; eight queries against one million conformers
+require 672 MB for scores alone. The default size guard is 4 GiB, adjustable
 with `max_bytes`.
 
 ### Score columns and poses
@@ -397,12 +599,13 @@ Score columns are named in `roshambo3.scores`:
 
 | Columns | Contents |
 |---|---|
-| 0–2 | Tanimoto: combination, shape, color |
+| 0–2 | Similarity: combination, shape, color. The Tanimoto unless a Tversky was requested; see [Choosing a similarity](#choosing-a-similarity) |
 | 3–4 | Shape overlap `V_AB`, color overlap |
 | 5–8 | Shape self-overlaps `V_AA`, `V_BB`, then query and library color self-overlaps |
 | 9–12 | Pose quaternion |
 | 13–15 | Translation |
 | 16–19 | Start-mode quaternion |
+| 20 | Penalty volume `mu * E` subtracted from the shape overlap (exactly 0 without a penalty field) |
 
 The pose transforms the library conformer. `aligned_poses()` applies that
 transform, then the reported start-mode rotation. Field paths and CPU
@@ -480,21 +683,20 @@ corpus = r3.open_corpus("corpus")
 queries = r3.load_queries("query.sdf", backend="cuda")
 n_groups = len(corpus.group_table)
 parts = []
+sinks = []
 for device_id in range(2):
     groups = list(range(device_id, n_groups, 2))
     if not groups:
         continue
     engine = Engine(backend="cuda", device_id=device_id)
     try:
-        _, result = engine.run(
-            R3gSource(corpus, groups=groups), queries, ScreenConfig(),
-            TopK(k=1000),
-        )
-        parts.append(result)
+        sink = TopK(k=1000)
+        engine.run(R3gSource(corpus, groups=groups), queries, ScreenConfig(), sink)
+        sinks.append(sink)
     finally:
         engine.close()
 
-merged = TopK.merge(parts, k=1000)
+merged = TopK.merge_sinks(sinks, k=1000)
 ```
 
 `merged` contains one `(scores, ids)` pair per query. Each `Engine.run()`

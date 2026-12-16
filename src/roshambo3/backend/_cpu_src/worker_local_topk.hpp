@@ -6,10 +6,12 @@
 #include <memory>
 #include <vector>
 
+#include "../score_layout.h"
+
 namespace r3 {
 namespace cpu {
 
-constexpr std::size_t kWorkerTopKScoreColumns = 20;
+constexpr std::size_t kWorkerTopKScoreColumns = R3_N_SCORE_COLUMNS;
 /// Default planning budget for opt-in CPU worker-local top-K state (256 MiB).
 constexpr std::size_t kWorkerTopKDefaultStateBudgetBytes = 256u << 20;
 /// Cache-line-padded per-worker row scratch used by sink-only scoring.
@@ -50,7 +52,7 @@ WorkerLocalTopKMemoryEstimate estimate_worker_local_topk_memory(
 /// Exact bounded top-K over rows reported by one persistent combo executor.
 ///
 /// The scorer remains responsible for every score and winning pose. This class
-/// only sees completed 20-column rows. `conformer_ids` and (for molecule mode)
+/// only sees completed score rows. `conformer_ids` and (for molecule mode)
 /// `molecule_ids` are borrowed immutable maps indexed by `library_row`; their
 /// owners must keep them alive until all callbacks and `finalize()` complete.
 /// They are neither copied nor included in the collector-state estimate.
@@ -99,7 +101,7 @@ public:
                     std::size_t n_score_columns);
 
     /// One canonically ordered result vector per query, each with at most K
-    /// rows. Every retained row carries its original 20 score/pose columns.
+    /// rows. Every retained row carries its original score/pose columns.
     std::vector<std::vector<WorkerTopKHit>> finalize() const;
 
     /// Maximum number of candidate rows any worker/query heap can hold.

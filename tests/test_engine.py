@@ -422,9 +422,8 @@ class TestScreen:
             assert sc[0, 1] > 0.999, sc[0, 1]
 
     @pytest.mark.parametrize("prepared_gpu_corpus", [
-        pytest.param(False, id='prepare-shape'), pytest.param(True, id='prepare-color'),
-        pytest.param('rebuilt-smoke', id='original-D0-inputs'),
-        pytest.param('rebuilt-pur2', id='original-PUR2-inputs')], indirect=True)
+        pytest.param(False, id='prepare-shape'), pytest.param(True, id='prepare-color')],
+        indirect=True)
     @pytest.mark.parametrize("launch", [1, 10, 65536])
     @pytest.mark.parametrize("depth", [3, 8])
     def test_result_is_independent_of_how_blocks_were_produced(

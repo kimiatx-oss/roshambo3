@@ -36,6 +36,7 @@ from .. import numerics
 
 from ..layout import check_interaction_matrices, library_counts_u8
 from .. import scores as _scores
+from .. import similarity as _similarity
 from ..scores import N_SCORE_COLUMNS, check_self_overlap_bound
 from .color_field_policy import (CPUColorFieldPolicy,
                                  ColorPlaneFieldCalibration)
@@ -63,7 +64,7 @@ def _thread_count(value) -> int:
 class CPUWorkerLocalTopKConfig:
     """Exact opt-in worker-local mode-3 top-K result configuration.
 
-    The selected score column ranks candidates; complete 20-column score/pose
+    The selected score column ranks candidates; complete score/pose
     rows and global IDs are returned per query. ``state_budget_bytes`` is a
     conservative planning estimate, not a strict allocator cap.
     """
@@ -89,7 +90,7 @@ class CPUWorkerLocalTopKConfig:
                 raise ValueError(f"{name} must be an integer >= {minimum}")
             object.__setattr__(self, name, int(integer))
         if self.rank_column >= N_SCORE_COLUMNS:
-            raise ValueError("rank_column must be in [0, 19]")
+            raise ValueError(f"rank_column must be in [0, {N_SCORE_COLUMNS - 1}]")
         if self.level not in ("conformer", "molecule"):
             raise ValueError("level must be 'conformer' or 'molecule'")
 
@@ -992,7 +993,8 @@ def prepare_combo_shape_evaluators(
         field_spacing_angstrom: Optional[float] = None,
         field_padding_angstrom: float = 8.0,
         field_storage: str = "fp32",
-        field_interpolation: str = "fp32"):
+        field_interpolation: str = "fp32",
+        penalty=None):
     """Build reusable query-scoped shape evaluators and query field grids.
 
     The handle owns reduced-coordinate snapshots and any query-prepared fields.
@@ -1007,6 +1009,13 @@ def prepare_combo_shape_evaluators(
     native half arithmetic or the conservative finite-difference bound fails.
     Pipelined/library-atom width-eight handles also serve the legacy field
     shape route through ``score_pairs(prepared_query_fields=handle)``.
+
+    ``penalty`` is a :class:`roshambo3.penalty.PenaltySpec` (or None). Its
+    lattice, rendered here at this spacing for each query, is merged into the
+    query field, so the handle searches and reports the penalized shape channel
+    (``doc/PENALTY_FIELD.md``). It needs a field shape backend; the analytic
+    backends have no lattice to merge into and refuse it. ``mu = 0`` is the
+    baseline and builds the ordinary handle.
     """
     from ..numerics import assert_arithmetic_pinned
 
@@ -1021,6 +1030,14 @@ def prepare_combo_shape_evaluators(
     prepare = extension().prepare_combo_shape_evaluators
     args = (qc, qn, backend, grain, int(shape_width),
             spacing, float(field_padding_angstrom))
+    rows = (None if penalty is None
+            else penalty.native_rows(qc, qn, spacing))
+    if rows is not None:
+        if backend in (0, 1):  # ScalarAnalytic, AnalyticSimd
+            raise ValueError(
+                "a penalty field requires a field shape backend; the "
+                "analytic shape backends have no lattice to merge it into")
+        return prepare(*args, storage, interpolation, rows)
     # Keep the new FP32-default Python wrapper compatible with a frozen
     # mainline DSO that predates the optional storage argument. FP16 itself is
     # accepted only by a DSO whose binding implements the storage selector.
@@ -1038,7 +1055,8 @@ def prepare_combo_shared_pose_queries(
         field_padding_angstrom: float = 8.0,
         shape_evaluators: Optional[object] = None,
         field_storage: str = "fp32",
-        field_interpolation: str = "fp32"):
+        field_interpolation: str = "fp32",
+        penalty=None):
     """Own reduced-frame query colors and the matching shape handle.
 
     The returned object is immutable and reusable across calls/threads. It
@@ -1070,7 +1088,7 @@ def prepare_combo_shared_pose_queries(
             shape_width=shape_width, field_spacing_angstrom=spacing,
             field_padding_angstrom=field_padding_angstrom,
             field_storage=field_storage,
-            field_interpolation=field_interpolation)
+            field_interpolation=field_interpolation, penalty=penalty)
     return extension().prepare_combo_shared_pose_queries(
         qc, qt, qn, r, p, shape_evaluators)
 
@@ -1193,9 +1211,11 @@ def score_pairs(
         library_conformer_ids: Optional[np.ndarray] = None,
         library_molecule_ids: Optional[np.ndarray] = None,
         check_stored_self: bool = True,
+        similarity: str = "tanimoto",
+        tversky_weight: Optional[float] = None,
         **inert,
 ) -> Union[np.ndarray, list]:
-    """Score ``[n_pairs, 20]`` on the CPU.
+    """Score ``[n_pairs, N_SCORE_COLUMNS]`` on the CPU.
 
     ``library_self_timing`` is a caller-owned diagnostic dict for mode 3.
     It receives coarse shape/color library fallback elapsed spans and counts
@@ -1264,7 +1284,7 @@ def score_pairs(
     Pass a context-managed ``CPUComboExecutor`` with a matching worker count to
     reuse persistent native workers across synchronous calls. Calls using one
     executor serialize. ``row_sink`` is a native-only observer called once per
-    completed 20-column dense result row; its score pointer is borrowed only
+    completed dense result row; its score pointer is borrowed only
     for the callback, and workers never invoke Python callbacks.
     ``row_sink_only=True`` is the opt-in block path: it requires a native sink,
     suppresses pair-dense output allocation, and returns ``None`` after all
@@ -1408,13 +1428,32 @@ def score_pairs(
     from ..reference.color import (MODE_SHAPE_ONLY,
                                    MODE_SHAPE_POSE_COLOR_RESCORE,
                                    MODE_COMBO_OPTIMAL)
-    if color_mode is None:
-        color_mode = (MODE_SHAPE_POSE_COLOR_RESCORE if color
-                      else MODE_SHAPE_ONLY)
-    if color_mode not in (MODE_SHAPE_ONLY, MODE_SHAPE_POSE_COLOR_RESCORE,
-                          MODE_COMBO_OPTIMAL):
+    # `color_mode` may be a ColorMode, or its string value for the callers and
+    # fixtures that predate the enum. One vocabulary, two spellings.
+    from .spec import ColorMode
+    if isinstance(color_mode, ColorMode):
+        color_mode = color_mode.value
+    if color_mode is not None and color_mode not in (
+            MODE_SHAPE_ONLY, MODE_SHAPE_POSE_COLOR_RESCORE,
+            MODE_COMBO_OPTIMAL):
         raise NotImplementedError(
             f"CPU color mode {color_mode!r} is not implemented")
+    if color_mode is None:
+        # `color=True` alone means mode 2, and it is worth being loud about
+        # that: mode 3 is the one where color steers the pose, and a caller who
+        # wanted it gets color rescored at a pose chosen without color, with
+        # scores that look entirely reasonable. Stated here rather than left in
+        # the default, because this line is where it happens.
+        color_mode = (MODE_SHAPE_POSE_COLOR_RESCORE if color
+                      else MODE_SHAPE_ONLY)
+    elif bool(color) != (color_mode != MODE_SHAPE_ONLY):
+        # Refused, not reconciled. `color` and `color_mode` encode the same
+        # thing, so a disagreement is a caller who believes one of them and is
+        # about to get the other.
+        raise ValueError(
+            f"color={color!r} contradicts color_mode={color_mode!r}: "
+            f"{'a color mode needs color=True' if color_mode != MODE_SHAPE_ONLY else 'color=True needs a color mode'}. "
+            "They name one choice; see roshambo3.backend.spec.ColorMode.")
     if not 0.0 <= float(mixing) <= 1.0:
         raise ValueError("mixing must be in [0, 1]")
     thread_count = _thread_count(threads)
@@ -1527,6 +1566,24 @@ def score_pairs(
         raise ValueError("color=True requires a color scoring mode")
     if not use_color and float(mixing) != 0.0:
         raise ValueError("shape_only mode requires mixing=0")
+    # Which similarity the reported ratio is. Validated here so a bad name or
+    # weight is refused at the Python boundary with a reason, rather than
+    # arriving at the kernel as three silently wrong floats.
+    _similarity.validate(similarity, tversky_weight)
+    similarity_coefficients = _similarity.coefficients(similarity,
+                                                       tversky_weight)
+    # Color and combination scoring honour the similarity too. `mixing` keeps
+    # its meaning: it blends the two channels' ratios exactly as before. Both
+    # channels share one X, and both are then "C over a weighted mix of the two
+    # self-overlaps" -- at X=1, both read as "fraction of the QUERY covered",
+    # for shape and for pharmacophores respectively.
+    #
+    # What does change is that each channel's per-pair attainable range depends
+    # on that channel's own A/B ratio, and shape and color ratios differ. That
+    # is already true under the Tanimoto, whose per-pair maximum also varies
+    # with A/B; a Tversky away from X=0.5 widens it and lets it exceed 1. So
+    # `mixing` may need retuning per X, which is a documentation matter rather
+    # than a reason to refuse.
     # Color grains: 0 is the unchanged scalar path; 11 runs eight independent
     # AVX2 conformer lanes; 16 maps each pair's four standard starts to
     # independent start lanes, two pairs per eight-lane block. Both vector
@@ -1766,6 +1823,12 @@ def score_pairs(
         steps=int(opt["steps"]), lr_q=float(opt["lr_q"]),
         lr_t=float(opt["lr_t"]), start_mode=int(start_mode))
     kw["final_start_policy"] = native_final_start_policy
+    if similarity != _similarity.TANIMOTO:
+        # Omitted entirely for the default, so the shipped path reaches the
+        # kernel byte-for-byte as before rather than through a coefficient
+        # branch that happens to evaluate to the same thing.
+        kw["similarity_coefficients"] = [float(c)
+                                         for c in similarity_coefficients]
     if "prepared_shape_library_self_reduced" in inert:
         raise ValueError(
             "prepared_shape_library_self_reduced is an internal prepared-handle value")
@@ -1799,7 +1862,7 @@ def score_pairs(
                 int(opt["steps"]), np.float32(opt["lr_q"]),
                 np.float32(opt["lr_t"]), int(start_mode), np.float32(mixing),
                 with_census, with_phase_timers, color_grain,
-                field_backend_codes, 0.5, 4.0, prepared_color_fields,
+                field_backend_codes, prepared_color_fields,
                 shape_backend_code, shape_grain_code, int(shape_width),
                 np.float32(effective_shape_field_spacing),
                 np.float32(shape_field_padding_angstrom),
@@ -1814,7 +1877,15 @@ def score_pairs(
                 (worker_topk_sink if worker_topk_sink is not None else row_sink),
                 worker_topk_sink is None and not row_sink_only,
                 library_self_timing is not None, bool(factor_canonical_torque),
-                optimizer_exp_mode, bool(canonical_color_kernel), native_final_start_policy)
+                optimizer_exp_mode, bool(canonical_color_kernel), native_final_start_policy,
+                # By keyword, through the combo entry point's kwargs tail, not
+                # as positional slot 45: that list is mostly floats and bools,
+                # where a misordering type-checks and shifts a score silently.
+                # Omitted entirely for the default so the shipped path is
+                # unchanged.
+                **({} if similarity == _similarity.TANIMOTO else
+                   {"similarity_coefficients":
+                    [float(c) for c in similarity_coefficients]}))
         except BaseException:
             if worker_topk_sink is not None:
                 worker_topk_sink.discard_after_failure()
@@ -1860,7 +1931,13 @@ def score_pairs(
             with_phase_timers, False, color_grain, None,
             (prepared_library.color_values
              if prepared_library is not None and prepared_library.color_prepared
-             else None))
+             else None),
+            # The rescore reports a ratio too, so it must know which similarity
+            # that ratio is -- otherwise a Tversky run would carry a Tversky
+            # shape score in column 1 and a Tanimoto color score in column 2.
+            **({} if similarity == _similarity.TANIMOTO else
+               {"similarity_coefficients":
+                [float(c) for c in similarity_coefficients]}))
         if stats is not None:
             stats = dict(stats)
             for name, value in color_stats.items():

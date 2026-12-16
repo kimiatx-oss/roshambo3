@@ -200,13 +200,16 @@ def screen(queries: Union[PathLike, QuerySet, Sequence],
     call. ``None`` means
     :func:`roshambo3.engine.conformers_per_launch`, which takes the default
     and bounds it by what the device top-K's state will cost at *this* ``k``
-    and query count -- the state is ``n_queries * (k + 2 * launch) * 20``
+    and query count -- the state is ``n_queries * (k + 2 * launch) * 21``
     floats, so it grows with the panel as well as with the launch size, and its
     capacity is fixed on the first launch. This is the only place that knows
     both numbers, which is why the bound is applied here and not in the source.
 
     For several GPUs, run one :class:`Engine` per device over disjoint
-    ``groups`` and merge with :meth:`roshambo3.engine.TopK.merge`.
+    ``groups`` and merge the SINKS with
+    :meth:`roshambo3.engine.TopK.merge_sinks`, which also refuses sinks that
+    were scored under different similarities; :meth:`~roshambo3.engine.TopK.merge`
+    takes bare arrays and cannot see that.
 
     ``backend='cpu'`` selects CPU scoring. Supported color FIELD/IN_GRADIENT
     shape, fixed-pose color and combo requests use the fast worker route, with
@@ -327,9 +330,15 @@ def screen(queries: Union[PathLike, QuerySet, Sequence],
         groups = set(np.searchsorted(offsets, hit_gids, side="right").tolist())
         touched = {gi: t for gi, t in run_tables().items() if gi in groups}
     catalog = Catalog(corp, run_tables=touched)
+    # Labelled with the similarity that produced them. Without this every hit
+    # list reported "tanimoto", so a Tversky run exported a similarity column
+    # naming the wrong measure -- worse than having no column at all.
     hits = [QueryHits(query_name=qs.names[i], query_index=i,
                       gids=np.asarray(ids), scores=np.asarray(sc),
                       rank_col=sink.rank_col, level=level,
+                      similarity=getattr(sink, "similarity", "tanimoto"),
+                      tversky_weight=getattr(sink, "tversky_weight", None),
+                      penalty=getattr(sink, "penalty", None),
                       mol_id=catalog.mol_ids(ids), conf_idx=catalog.conf_indices(ids))
             for i, (sc, ids) in enumerate(per_query)]
     return ScreenResult(hits=hits, corpus=corp, stats=stats, _catalog=catalog)
@@ -344,12 +353,12 @@ def score_matrix(queries: Union[PathLike, QuerySet, Sequence],
                  max_bytes: int = 4 << 30,
                  color_generator=None, backend=None,
                  trust_definitions: Sequence[str] = ()):
-    """Every pair's full score row: ``[n_queries, n_conformers, 20]``.
+    """Every pair's full score row: ``[n_queries, n_conformers, N_SCORE_COLUMNS]``.
 
     The all-pairs mode. It copies the whole dense block back, which is exactly
     what the device top-K exists to avoid, so it is size-guarded and is for a
     corpus small enough that the matrix itself is the deliverable -- not for a
-    screen. A row is 80 B, so 8 queries against 1e6 conformers is 6.4 GB.
+    screen. A row is 84 B, so 8 queries against 1e6 conformers is 0.67 GB.
 
     ``trust_definitions``: as in :func:`screen`.
     """

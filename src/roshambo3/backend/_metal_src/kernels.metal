@@ -1,7 +1,7 @@
 // The experimental Apple Silicon Metal backend: every GPU kernel it runs.
 //
 // This file is compiled at runtime, not at build time. backend/metal.py
-// prepends three #defines (below), appends one generated entry point per
+// prepends the #defines (below), appends one generated entry point per
 // subset of color-field planes (`_color_kernel_source`, which slices this
 // text between the diagonal-factored optimizer and the rescore kernel), and
 // hands the result to runtime.mm, which builds it with MTLMathModeSafe and
@@ -39,6 +39,16 @@
 //   R3_METAL_COLOR_TEXTURE_FIELDS  the same choice for color-plane fields
 #include <metal_stdlib>
 using namespace metal;
+// The score row width. backend/metal.py prepends it from roshambo3.scores
+// (tests/test_score_layout.py keeps that equal to backend/score_layout.h);
+// there is deliberately no default, so a missing definition fails to compile
+// instead of writing rows at the wrong stride.
+#ifndef R3_N_SCORE_COLUMNS
+#error "R3_N_SCORE_COLUMNS must be defined (backend/metal.py prepends it)"
+#endif
+#ifndef R3_COL_PENALTY_OVERLAP
+#error "R3_COL_PENALTY_OVERLAP must be defined (backend/metal.py prepends it)"
+#endif
 #ifndef R3_METAL_FAST_SEARCH_EXP2
 #define R3_METAL_FAST_SEARCH_EXP2 1
 #endif
@@ -108,6 +118,10 @@ struct Params {
         texture_query_begin, texture_query_count;
     float mixing, lrq, lrt, padding;
     uint pair_begin;
+    // Similarity coefficients: den = wa*A + wb*B + wc*C, Tanimoto at
+    // (1, 1, -1). Appended, so every field before this keeps its offset and
+    // metal.py's existing packing is unchanged up to the new tail.
+    float sim_wa, sim_wb, sim_wc;
 };
 
 // One field lattice, in the reduced frame. origin_h.xyz is node (0,0,0) and
@@ -276,6 +290,37 @@ float color_value(float3 delta, uint ta, uint tb, device const float* r,
 float tanimoto(float v, float sum) {
     float den = sum - v;
     return den > 0 ? v / den : 0;
+}
+
+// C / (wa*A + wb*B + wc*C), guarded the same way. Takes the two self-overlaps
+// rather than their sum, because a general denominator weights them
+// separately and cannot be recovered from the sum.
+//
+// The shipped Tanimoto keeps the literal expression above: the general form is
+// three multiplies and two adds where that is two operations, a different
+// contraction, and NUMERICS_POLICY section 2 makes an unintended one a
+// declared numerics change.
+float r3_sim_ratio(float v, float a, float b, float wa, float wb, float wc) {
+    if (wa == 1.0f && wb == 1.0f && wc == -1.0f) return tanimoto(v, a + b);
+    float den = wa * a + wb * b + wc * v;
+    return den > 0 ? v / den : 0;
+}
+
+// The residual channel weight, as on CUDA: the gradients reaching this point
+// are already divided by their channel's S_AA + S_BB, so what is applied is
+// dT/dC times that sum. For the Tanimoto that is (sum/den)^2; in general it is
+// (wa*A + wb*B)*sum/den^2, which for ANY Tversky -- whose wc is zero --
+// collapses to sum/den. Not a square: a different shape, not the same
+// expression with other coefficients.
+float r3_sim_weight(float v, float a, float b, float wa, float wb, float wc) {
+    float sum = a + b;
+    if (wa == 1.0f && wb == 1.0f && wc == -1.0f) {
+        float d = sum - v;
+        return d > 0 ? sum * sum / (d * d) : 0;
+    }
+    float num = wa * a + wb * b;
+    float den = num + wc * v;
+    return den > 0 ? num * sum / (den * den) : 0;
 }
 
 // Query self-overlaps (S_AA shape, S_AA color) as float2, one thread per
@@ -573,16 +618,17 @@ float2 exact(uint qr, uint br, float4 pose, float3 t, uint lane,
     return float2(reduce4(v.x), reduce4(v.y));
 }
 
-// Write one 20-column score row (column names in roshambo3/scores.py):
+// Write one R3_N_SCORE_COLUMNS-column score row (names in roshambo3/scores.py):
 // Tanimotos 0-2, volumes 3-8 (reduced overlaps times PREF/CPREF), pose
 // quaternion 9-12, translation 13-15 in physical A (t / SCALE), and the start
 // quaternion 16-19 as the identity because the start rotation is already
 // folded into the pose (see optimize_body).
 void write_score(device float* out, uint row, float4 pose, float3 t, float2 v,
                  float2 aa, float2 bb, constant Params& p) {
-    device float* o = out + row * 20;
-    float ts = tanimoto(v.x, aa.x + bb.x),
-          tc = p.color ? tanimoto(v.y, aa.y + bb.y) : 0;
+    device float* o = out + row * R3_N_SCORE_COLUMNS;
+    float ts = r3_sim_ratio(v.x, aa.x, bb.x, p.sim_wa, p.sim_wb, p.sim_wc),
+          tc = p.color ? r3_sim_ratio(v.y, aa.y, bb.y,
+                                      p.sim_wa, p.sim_wb, p.sim_wc) : 0;
     o[0] = p.color ? (1 - p.mixing) * ts + p.mixing * tc : ts;
     o[1] = ts;
     o[2] = tc;
@@ -598,6 +644,7 @@ void write_score(device float* out, uint row, float4 pose, float3 t, float2 v,
         o[13 + k] = t[k] / SCALE;
     o[16] = 1;
     o[17] = o[18] = o[19] = 0;
+    o[R3_COL_PENALTY_OVERLAP] = 0;
 }
 
 // The pose search for one (query, library) pair, four lanes per pair, then
@@ -791,9 +838,14 @@ void optimize_body(device const float4* q, device const int* types,
             if (step == p.steps) {
                 // Without combo the sum is fixed per pair, so the raw shape
                 // overlap orders starts the same way its Tanimoto would.
-                float key = p.combo ? (1 - p.mixing) * tanimoto(ov.x, sum.x) +
-                                          p.mixing * tanimoto(ov.y, sum.y)
-                                    : ov.x;
+                float key = p.combo
+                    ? (1 - p.mixing) * r3_sim_ratio(ov.x, qs[qr].x, bs[br].x,
+                                                    p.sim_wa, p.sim_wb,
+                                                    p.sim_wc) +
+                          p.mixing * r3_sim_ratio(ov.y, qs[qr].y, bs[br].y,
+                                                  p.sim_wa, p.sim_wb,
+                                                  p.sim_wc)
+                    : ov.x;
                 if (key > best) {
                     best = key;
                     bestq = eff;
@@ -806,10 +858,26 @@ void optimize_body(device const float4* q, device const int* types,
                 cgt = reduce4(cgt);
                 // Turn the S-normalized overlap gradients into the gradient of
                 // the mixed Tanimoto: dT/dV = S / (S - V)^2 for T = V/(S - V).
-                float ds = sum.x - ov.x, dc = sum.y - ov.y;
-                float ws =
-                    ds > 0 ? (1 - p.mixing) * sum.x * sum.x / (ds * ds) : 0;
-                float wc = dc > 0 ? p.mixing * sum.y * sum.y / (dc * dc) : 0;
+                // The default path keeps its ORIGINAL association. The old
+                // expression was `(1 - p.mixing) * sum.x * sum.x / (ds * ds)`,
+                // which evaluates as `(((1-m)*sum)*sum)/(ds*ds)`; factoring the
+                // weight out into a helper would make it
+                // `(1-m) * ((sum*sum)/(d*d))`, a different float32 rounding and
+                // so a declared numerics change on a path that is meant to be
+                // untouched.
+                float ws, wc;
+                if (p.sim_wa == 1.0f && p.sim_wb == 1.0f && p.sim_wc == -1.0f) {
+                    float ds = sum.x - ov.x, dc = sum.y - ov.y;
+                    ws = ds > 0 ? (1 - p.mixing) * sum.x * sum.x / (ds * ds) : 0;
+                    wc = dc > 0 ? p.mixing * sum.y * sum.y / (dc * dc) : 0;
+                } else {
+                    ws = (1 - p.mixing) *
+                         r3_sim_weight(ov.x, qs[qr].x, bs[br].x,
+                                       p.sim_wa, p.sim_wb, p.sim_wc);
+                    wc = p.mixing *
+                         r3_sim_weight(ov.y, qs[qr].y, bs[br].y,
+                                       p.sim_wa, p.sim_wb, p.sim_wc);
+                }
                 gr = ws * gr + wc * cgr;
                 gt = ws * gt + wc * cgt;
             }
@@ -971,7 +1039,8 @@ bool before(uint a, uint b, device const float* scores,
             device const ulong* gids, device const ulong* mids,
             constant Sort& p) {
     if (p.molecule && mids[a] != mids[b]) return mids[a] < mids[b];
-    float sa = scores[a * 20 + p.rank], sb = scores[b * 20 + p.rank];
+    float sa = scores[a * R3_N_SCORE_COLUMNS + p.rank],
+          sb = scores[b * R3_N_SCORE_COLUMNS + p.rank];
     if (sa != sb) return sa > sb;
     if (gids[a] != gids[b]) return gids[a] < gids[b];
     return a < b;
@@ -1012,7 +1081,7 @@ kernel void deduplicate(device const uint* indices, device float* scores,
                         device const ulong* mids, constant Sort& p,
                         uint tid [[thread_position_in_grid]]) {
     if (tid && tid < p.n && mids[indices[tid]] == mids[indices[tid - 1]])
-        scores[indices[tid] * 20 + p.rank] = -INFINITY;
+        scores[indices[tid] * R3_N_SCORE_COLUMNS + p.rank] = -INFINITY;
 }
 
 // Copy the first sizes.y rows of the sorted order (the retained top-K).
@@ -1023,8 +1092,8 @@ kernel void gather(device const uint* indices, device const float* scores,
                    uint tid [[thread_position_in_grid]]) {
     if (tid >= sizes.y) return;
     uint i = indices[tid];
-    for (uint k = 0; k < 20; k++)
-        selected[tid * 20 + k] = scores[i * 20 + k];
+    for (uint k = 0; k < R3_N_SCORE_COLUMNS; k++)
+        selected[tid * R3_N_SCORE_COLUMNS + k] = scores[i * R3_N_SCORE_COLUMNS + k];
     outids[tid] = gids[i];
     outmids[tid] = mids[i];
 }
@@ -1040,8 +1109,8 @@ kernel void join_rows(device const float* fresh, device const ulong* mols,
                       uint tid [[thread_position_in_grid]]) {
     if (tid >= p[0] + p[1]) return;
     if (tid < p[1]) {
-        for (uint k = 0; k < 20; k++)
-            joined[tid * 20 + k] = old[tid * 20 + k];
+        for (uint k = 0; k < R3_N_SCORE_COLUMNS; k++)
+            joined[tid * R3_N_SCORE_COLUMNS + k] = old[tid * R3_N_SCORE_COLUMNS + k];
         gids[tid] = oldids[tid];
         mids[tid] = oldmids[tid];
     } else {
@@ -1049,8 +1118,8 @@ kernel void join_rows(device const float* fresh, device const ulong* mols,
         // pair list when one is given), so row p[2] + j is library row j and
         // no pair list is bound.
         uint row = p[2] + tid - p[1], br = tid - p[1];
-        for (uint k = 0; k < 20; k++)
-            joined[tid * 20 + k] = fresh[row * 20 + k];
+        for (uint k = 0; k < R3_N_SCORE_COLUMNS; k++)
+            joined[tid * R3_N_SCORE_COLUMNS + k] = fresh[row * R3_N_SCORE_COLUMNS + k];
         gids[tid] = (ulong(p[4]) << 32) + p[3] + br;
         mids[tid] = mols[br];
     }
@@ -1072,7 +1141,7 @@ kernel void count_self_overlap_bound(device const float* scores,
                                      constant uint2& p,
                                      uint row [[thread_position_in_grid]]) {
     if (row >= p.x) return;
-    device const float* s = scores + row * 20;
+    device const float* s = scores + row * R3_N_SCORE_COLUMNS;
     float selves = s[5] + s[6];
     if (2.0f * s[3] > selves * (1.0f + as_type<float>(p.y))) {
         atomic_fetch_add_explicit(&out[0], 1u, memory_order_relaxed);

@@ -3,6 +3,7 @@ import numpy as np
 import pytest
 from bench.numerics_cuda_winners import snapshot,gpu_inputs
 from bench.numerics_backends import seeded_panel
+from roshambo3.scores import N_SCORE_COLUMNS
 
 
 @pytest.fixture(scope='module')
@@ -66,7 +67,19 @@ def test_native_objectives_can_be_requested_without_ids(live_cuda):
     inputs=gpu_inputs(seeded_panel())
     objectives=np.full((32,4),np.nan,np.float32)
     rows=live_cuda.score_pairs(**inputs,pose_search=PoseSearch.ANALYTIC,start_objectives=objectives)
-    np.testing.assert_array_equal(rows[:,1],np.max(objectives,axis=1))
+    assert np.isfinite(objectives).all()
+    # Since NUMERICS_POLICY section 4i the shape objective is the raw reduced
+    # overlap -- the start-selection criterion -- and no longer the Tanimoto.
+    # That is the same quantity, in the same units, the FIELD path writes, but
+    # it is NOT any score column: column 3 is the same overlap scaled by the
+    # shape prefactor, and column 1 is a ratio. So no column equality is
+    # asserted, exactly as test_numerics_cuda_field_winners explains for its
+    # own path. What is pinned is that the recorded winner is the argmax of the
+    # objectives, which is the invariant selection actually has to satisfy.
+    winners=np.zeros(32,np.int32)
+    rows=live_cuda.score_pairs(**inputs,pose_search=PoseSearch.ANALYTIC,
+                               start_objectives=objectives,winning_starts=winners)
+    np.testing.assert_array_equal(winners,np.argmax(objectives,axis=1))
 
 
 def test_metadata_rejects_overlapping_outputs(live_cuda):
@@ -77,7 +90,7 @@ def test_metadata_rejects_overlapping_outputs(live_cuda):
     with pytest.raises(ValueError,match='overlap'):
         live_cuda.score_pairs(**inputs,pose_search=PoseSearch.ANALYTIC,
             winning_starts=ids,start_objectives=objectives)
-    rows=np.empty((32,20),np.float32)
+    rows=np.empty((32,N_SCORE_COLUMNS),np.float32)
     with pytest.raises(ValueError,match='overlap'):
         live_cuda.score_pairs(**inputs,pose_search=PoseSearch.ANALYTIC,out=rows,
             winning_starts=rows.reshape(-1).view(np.int32)[:32])

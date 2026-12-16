@@ -18,7 +18,8 @@ import os
 from dataclasses import dataclass, field
 from typing import Mapping, Optional
 
-from ..backend.spec import (ColorLoop, ColorPlacement, CoordResidency, PoseSearch,
+from ..penalty import PenaltySpec
+from ..backend.spec import (ColorLoop, ColorMode, ColorPlacement, CoordResidency, PoseSearch,
                             STAGED_ELEMENT_BYTES, STAGED_PLANES, UpdateLanes,
                             UpdateRule, analytic_block_shared_bytes, carveout_for)
 from ..optimizer import resolve_optimizer_settings
@@ -448,6 +449,37 @@ class ScreenConfig:
     mixing: float = 0.0
     """0 = shape, 1 = color, in between = a mixed objective."""
 
+    similarity: str = "tanimoto"
+    """Which similarity the reported ratio is -- see :mod:`roshambo3.similarity`.
+
+    ``"tversky"`` additionally needs :attr:`tversky_weight`, and applies to the
+    color channel and the combination score as well as to shape. ``mixing``
+    keeps its meaning: both channels use the same ``X``, so at ``X=1`` each
+    reads as "fraction of the query covered" -- of its shape, and of its
+    pharmacophores. Each channel's per-pair attainable range does depend on
+    that channel's own ``A/B`` ratio, which is already true of the Tanimoto and
+    which a Tversky away from 0.5 widens, so ``mixing`` may need retuning
+    per ``X``.
+
+    Named ``similarity`` and not ``metric``: :mod:`roshambo3.metrics` is the
+    evaluation machinery (recall, enrichment, rank agreement) and a second
+    sense of "metric" here would be a standing trap."""
+
+    tversky_weight: Optional[float] = None
+    """The **query** weight ``X`` in ``[0, 1]`` for ``similarity="tversky"``.
+
+    ``X=1`` reports ``C/A`` -- how much of the query is covered -- ``X=0``
+    reports ``C/B``, and ``X=0.5`` is Dice. One value per run, not per query.
+    Refused unless the similarity is Tversky, so a weight cannot be set and
+    silently ignored."""
+
+    penalty: Optional[PenaltySpec] = None
+    """A repulsive penalty field on the shape channel (``doc/PENALTY_FIELD.md``):
+    the shape overlap becomes ``V_AB - mu * E`` and every shape quantity follows.
+    None, or a spec with ``mu = 0``, is the baseline exactly. Supported by field
+    search on the CPU worker route, on CUDA, and on Metal (unverified on Apple
+    hardware); every other route refuses it by name."""
+
     steps: int = 25
     lr_t: Optional[float] = None
     """None derives it from ``steps``. Give both only with a reason."""
@@ -676,6 +708,31 @@ class ScreenConfig:
     without preparing their sink state. Dense/callback sinks are unsupported.
     """
 
+    def __post_init__(self):
+        # Refused when the config is built, not when the first block is scored.
+        # Without this a bad similarity or a stray weight surfaced only inside a
+        # backend, after the corpus was opened and the queries featurized -- on
+        # a large screen that is a long wait for an error that was knowable at
+        # the command line.
+        from .. import similarity as _similarity
+        _similarity.validate(self.similarity, self.tversky_weight)
+        # validate() accepts anything float() accepts, so "0.5" passed it. A
+        # string and a float of the same weight must not be different
+        # similarities to the merge guard, which compares by equality.
+        if self.tversky_weight is not None:
+            self.tversky_weight = float(self.tversky_weight)
+
+    @property
+    def color_mode(self) -> ColorMode:
+        """Which of the three color modes this config names.
+
+        ``color`` and ``color_placement`` encode three states across two
+        fields; this is the single value they add up to, so callers ask once
+        rather than re-deriving the combination. See
+        :class:`roshambo3.backend.spec.ColorMode`.
+        """
+        return ColorMode.of(bool(self.color), self.color_placement)
+
     def resolved_optimizer(self) -> dict:
         """Resolve steps/lr_t through the steps/lr_t coupling, or raise."""
         s: dict = {"steps": int(self.steps), "lr_q": float(self.lr_q),
@@ -775,6 +832,9 @@ class ScreenConfig:
             "pose_search": self.pose_search,
             "color": bool(self.color),
             "mixing": float(self.mixing),
+            "similarity": str(self.similarity),
+            "tversky_weight": (None if self.tversky_weight is None
+                               else float(self.tversky_weight)),
             "steps": int(opt["steps"]),
             "lr_t": float(opt["lr_t"]),
             "lr_q": float(opt["lr_q"]),

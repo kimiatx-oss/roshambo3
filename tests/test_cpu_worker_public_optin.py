@@ -17,6 +17,7 @@ from tests.codec_fixtures import make_codec_fixture
 from tests.test_cpu_worker_owned_scan import (
     _compact_reference, _query_set, _reference_topk, _source,
 )
+from roshambo3.scores import N_SCORE_COLUMNS
 
 
 def _config(**kwargs):
@@ -42,7 +43,7 @@ def test_explicit_route_uses_existing_scan_without_sink_state(
     source, queries = inputs
     engine = Engine(backend=cpu)
     sink = sink_type(2, rank_col=1)
-    rows = np.zeros((1, 20), np.float32)
+    rows = np.zeros((1, N_SCORE_COLUMNS), np.float32)
     gids = np.array([9], np.int64)
     mids = np.array([70], np.int64)
     calls = []
@@ -73,7 +74,7 @@ def test_public_precision_policy_passes_fp32_auto_and_explicit_request(
     source, queries = inputs
     engine = Engine(backend=cpu)
     monkeypatch.setattr(engine_module.platform, "machine", lambda: "aarch64")
-    rows = np.zeros((1, 20), np.float32)
+    rows = np.zeros((1, N_SCORE_COLUMNS), np.float32)
     gids = np.array([9], np.int64)
     calls = []
 
@@ -127,11 +128,26 @@ def test_native_shape_default_still_matches_explicit_dense_ranking(tmp_path):
     np.testing.assert_array_equal(result[0][1], dense.gids[order])
 
 
+# A second, hand-written statement of what the worker route supports, not
+# imported from the engine, so that widening the engine's whitelist needs a
+# second edit here. That is a speed bump, not a detector: someone who edits both
+# literals to add a name the route does not actually implement passes this
+# file's set checks. The thing that catches "whitelisted but not implemented"
+# is behavioral -- TestTheWorkerRouteHonoursTheSimilarity below scores with the
+# setting and compares against the oracle -- and it only covers names that have
+# such a test. (This is how `similarity` was once whitelisted while the combo
+# branch silently never passed it.)
 SUPPORTED = {
     "cpu_worker", "color", "mixing", "pose_search", "color_placement",
     "steps", "lr_t", "lr_q", "start_mode", "update_rule", "budget_override",
-    "field_spacing_a", "field_pad_a",
+    "field_spacing_a", "field_pad_a", "similarity", "tversky_weight", "penalty",
 }
+
+
+def test_the_supported_set_matches_the_engines():
+    """The two literals agree -- checked here rather than by importing one."""
+    from roshambo3.engine.engine import _CPU_WORKER_CONFIG_FIELDS
+    assert SUPPORTED == _CPU_WORKER_CONFIG_FIELDS
 
 
 @pytest.mark.parametrize("name", [f.name for f in fields(ScreenConfig)
@@ -286,3 +302,63 @@ def test_public_failure_cleans_up_and_reuse_has_no_partial_result(inputs, monkey
     assert stats.n_conformers == sum(g["n_conf"] for g in source.corpus.group_table)
     assert len(result) == 2 and all(len(gids) == 2 for _, gids in result)
     assert len(closed) == 2 and all(executor.closed for executor in closed)
+
+
+class TestTheWorkerRouteHonoursTheSimilarity:
+    """End to end through Engine.run, not through cpu.score_pairs.
+
+    Every Tversky test written when the feature landed drove the backend
+    directly, so two engine routes shipped ignoring the similarity entirely:
+    the combo branch never passed it, and the mode 2 rescore in cpu_modes --
+    a SECOND caller of rescore_scalar_color -- used the default Tanimoto. Both
+    produced plausible numbers and refused nothing. These drive the route a
+    user actually gets.
+    """
+
+    @staticmethod
+    def _scores(engine, source, queries, config):
+        # The worker route takes an exact top-K sink, not a dense one. k is
+        # large enough to retain every row of the fixture, so this is the whole
+        # score block in ranked order.
+        hits = engine.run(source, queries, config, HostTopK(64))[1]
+        return np.concatenate([rows for rows, _ in hits])
+
+    @pytest.mark.parametrize("placement,what", [
+        (ColorPlacement.IN_GRADIENT, "combo"),
+        (ColorPlacement.AT_POSE, "rescore"),
+    ])
+    def test_tversky_reaches_the_kernel(self, inputs, placement, what):
+        """The ratio columns must MOVE with X. If the route drops the
+        similarity the kernel reports Tanimoto and every column is identical
+        for every X, which is precisely how this went unnoticed."""
+        source, queries = inputs
+        engine = Engine(backend=cpu)
+        seen = []
+        for x in (0.0, 1.0):
+            cfg = replace(_config(), color_placement=placement,
+                          similarity="tversky", tversky_weight=x)
+            seen.append(self._scores(engine, source, queries, cfg).copy())
+        assert not np.array_equal(seen[0][:, 1], seen[1][:, 1]), (
+            f"{what}: the shape ratio did not move with X")
+        assert not np.array_equal(seen[0][:, 2], seen[1][:, 2]), (
+            f"{what}: the color ratio did not move with X -- the color path "
+            "is still on the Tanimoto")
+
+    def test_both_channels_use_the_same_similarity(self, inputs):
+        """Column 2 must be the Tversky of columns 4/7/8, not a Tanimoto.
+
+        A mixed row -- Tversky shape, Tanimoto color -- is the failure that
+        raises nothing and reads as reasonable.
+        """
+        from roshambo3 import similarity as S
+        source, queries = inputs
+        engine = Engine(backend=cpu)
+        x = 1.0
+        cfg = replace(_config(), color_placement=ColorPlacement.AT_POSE,
+                      similarity="tversky", tversky_weight=x)
+        rows = self._scores(engine, source, queries, cfg)
+        c = S.coefficients("tversky", x)
+        want = np.array([S.evaluate(float(r[4]), float(r[7]), float(r[8]), c)
+                         for r in rows])
+        tol = 32 * np.spacing(np.maximum(np.abs(want), 1e-30).astype(np.float32))
+        assert np.all(np.abs(rows[:, 2].astype(np.float64) - want) <= tol)

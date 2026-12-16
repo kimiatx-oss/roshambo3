@@ -15,6 +15,7 @@ from roshambo3.reference.color import (
 
 from test_cpu_color_start_lanes import _population
 from test_cpu_combo_threads import _combo_options
+from roshambo3.scores import N_SCORE_COLUMNS
 
 
 pytestmark = pytest.mark.skipif(not cpu.available(), reason="CPU extension absent")
@@ -111,7 +112,7 @@ def test_four_workers_preserve_sparse_repeated_out_of_order_rows_and_tails(
             n_pairs=n_pairs, claim_chunk_rows=128)
 
     np.testing.assert_array_equal(actual, expected)
-    assert actual.shape == (n_pairs, 20)
+    assert actual.shape == (n_pairs, N_SCORE_COLUMNS)
     assert stamp["claim_count"] == 5
     assert stamp["worker_parallelism_limit"] == 4
     assert len(claims) == 4
@@ -132,7 +133,7 @@ def test_empty_batch_is_safe_with_persistent_workers(color_grain):
             **options, **kw)
 
     np.testing.assert_array_equal(actual, expected)
-    assert actual.shape == (0, 20)
+    assert actual.shape == (0, N_SCORE_COLUMNS)
     assert diagnostic["scoring_claims_by_worker"] == [0, 0, 0, 0]
     assert diagnostic["workers_with_claims"] == 0
 

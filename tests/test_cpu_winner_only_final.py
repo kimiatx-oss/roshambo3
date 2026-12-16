@@ -139,7 +139,7 @@ def test_shape_rescore_cannot_use_color_to_choose_start():
             kw['interaction_r'],kw['interaction_p']*np.float32(factor),
             shape,.5,False,False,False,0)
         np.testing.assert_array_equal(shape[:,1],rescore[:,1])
-        np.testing.assert_array_equal(shape[:,9:20],rescore[:,9:20])
+        np.testing.assert_array_equal(shape[:,9:],rescore[:,9:])
 
 def test_unsafe_canonical_inputs_keep_existing_analytic_fallback():
     kw=_population(1,'canonical')

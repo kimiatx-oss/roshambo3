@@ -37,6 +37,7 @@
 
 #include "score.hpp"
 #include "field.hpp"
+#include "penalty_lattice.hpp"
 #include "field_avx2.hpp"
 #if defined(__aarch64__)
 #include "field_neon.hpp"
@@ -116,6 +117,41 @@ bool checked_mul(size_t a, size_t b, size_t& result) {
     return true;
 }
 
+// The allocation arithmetic for a lattice with `cells[axis]` NODES per axis
+// (the name is historical: it is the count of nodes, one more than the count
+// of cells). Shared by the query-box geometry below and the merged
+// query-plus-penalty geometry, so the two cannot disagree about what is
+// representable.
+bool field_node_counts_representable(const size_t cells[3]) {
+    // Node storage is four floats per node; `row` is one x-row of nodes and
+    // `tail` the padding after the node array, both in float elements.
+    size_t nodes_xy = 0, nodes = 0, row = 0, plane_elements = 0;
+    if (!checked_mul(cells[0], cells[1], nodes_xy) ||
+        !checked_mul(nodes_xy, cells[2], nodes) ||
+        !checked_mul(cells[0], size_t(4), row) ||
+        !checked_mul(row, cells[1], plane_elements))
+        return false;
+    size_t tail = 0, tail_with_row = 0, values = 0;
+    if (!checked_mul(row, cells[1], tail) ||
+        tail > std::numeric_limits<size_t>::max() - row - 8)
+        return false;
+    tail_with_row = tail + row + 8;
+    if (!checked_mul(nodes, size_t(4), values) ||
+        values > std::numeric_limits<size_t>::max() - tail_with_row)
+        return false;
+    // PreparedBlock offsets (including the zero sentinel) are uint32_t,
+    // while prepare_block constructs row/plane constants with signed-int
+    // multiplication and left shifts. size_t/vector capacity alone is not
+    // sufficient: reject these geometries before any field allocation.
+    if (values > size_t(std::numeric_limits<uint32_t>::max()) ||
+        row > size_t(std::numeric_limits<int>::max()) ||
+        plane_elements > size_t(std::numeric_limits<int>::max()))
+        return false;
+    values += tail_with_row;
+    const AlignedVector<float> empty;
+    return values <= empty.max_size() && plane_elements <= empty.max_size();
+}
+
 // Validate the grid arithmetic before plan_field converts its ceil'd extents
 // to int or build_field allocates nodes/tail. All units here are explicit:
 // cell extents are dimensionless counts; row/plane/tail values are float
@@ -162,33 +198,7 @@ bool field_geometry_representable(const Conformer& query,
         cells[axis] = size_t(extent) + 1;  // nodes = cells + one endpoint
     }
 
-    // Node storage is four floats per node; `row` is one x-row of nodes and
-    // `tail` the padding after the node array, both in float elements.
-    size_t nodes_xy = 0, nodes = 0, row = 0, plane_elements = 0;
-    if (!checked_mul(cells[0], cells[1], nodes_xy) ||
-        !checked_mul(nodes_xy, cells[2], nodes) ||
-        !checked_mul(cells[0], size_t(4), row) ||
-        !checked_mul(row, cells[1], plane_elements))
-        return false;
-    size_t tail = 0, tail_with_row = 0, values = 0;
-    if (!checked_mul(row, cells[1], tail) ||
-        tail > std::numeric_limits<size_t>::max() - row - 8)
-        return false;
-    tail_with_row = tail + row + 8;
-    if (!checked_mul(nodes, size_t(4), values) ||
-        values > std::numeric_limits<size_t>::max() - tail_with_row)
-        return false;
-    // PreparedBlock offsets (including the zero sentinel) are uint32_t,
-    // while prepare_block constructs row/plane constants with signed-int
-    // multiplication and left shifts. size_t/vector capacity alone is not
-    // sufficient: reject these geometries before any field allocation.
-    if (values > size_t(std::numeric_limits<uint32_t>::max()) ||
-        row > size_t(std::numeric_limits<int>::max()) ||
-        plane_elements > size_t(std::numeric_limits<int>::max()))
-        return false;
-    values += tail_with_row;
-    const AlignedVector<float> empty;
-    return values <= empty.max_size() && plane_elements <= empty.max_size();
+    return field_node_counts_representable(cells);
 }
 
 // FP16 storage is used only if every stored channel value is finite in half
@@ -254,9 +264,10 @@ void validate_request(const ShapePoseRequest& request) {
 // thread scoring against this query (query-field reuse).
 class PreparedFieldShapeEvaluator final : public PreparedShapeEvaluator {
 public:
-    PreparedFieldShapeEvaluator(const ShapeEvaluatorConfig& config,
-                                const Conformer& query,
-                                ShapeQueryMetadata metadata, FieldArm arm)
+    PreparedFieldShapeEvaluator(
+        const ShapeEvaluatorConfig& config, const Conformer& query,
+        ShapeQueryMetadata metadata, FieldArm arm,
+        std::shared_ptr<const ShapePenaltyInput> penalty = nullptr)
         : PreparedShapeEvaluator(config, query, metadata), arm_(arm) {
         validate_field_config(config, arm);
         validate_query(query_reduced());
@@ -269,9 +280,23 @@ public:
                 "shape-field dimensions, strides, or allocation size are not representable");
         const auto started = std::chrono::steady_clock::now();
         FieldNaive32 built;
-        build_shape_field_grid(owned_query.xyz, owned_query.n_atoms,
-                               config.field_spacing_angstrom,
-                               config.field_padding_angstrom, built);
+        if (penalty) {
+            // The penalty lattice is merged into the query field here, once, so
+            // every sampler arm below searches the merged lattice unchanged.
+            // The unmerged term is kept for the final exact rescore.
+            auto term = std::make_shared<PenaltyTerm>();
+            build_penalized_shape_field_grid(
+                owned_query.xyz, owned_query.n_atoms,
+                config.field_spacing_angstrom, config.field_padding_angstrom,
+                *penalty, built, *term);
+            term->mu = penalty->mu;
+            term->digest = penalty->digest;
+            penalty_term_ = std::move(term);
+        } else {
+            build_shape_field_grid(owned_query.xyz, owned_query.n_atoms,
+                                   config.field_spacing_angstrom,
+                                   config.field_padding_angstrom, built);
+        }
         metadata_.query_atoms = owned_query.n_atoms;
         metadata_.spacing_angstrom = config.field_spacing_angstrom;
         metadata_.padding_angstrom = config.field_padding_angstrom;
@@ -346,6 +371,9 @@ public:
             field32_ = std::move(built);
             metadata_.field_bytes = field32_.bytes();
         }
+        // The penalty term is retained beside the merged field (it is what the
+        // exact rescore samples), so it is part of what this handle holds.
+        if (penalty_term_) metadata_.field_bytes += penalty_term_->field.bytes();
     }
 
     // A human-readable description of the arithmetic actually compiled and
@@ -481,6 +509,13 @@ public:
 #endif
         }
 #endif
+        // Last, so no arm- or policy-specific branch above can replace the
+        // reduction string and drop the penalty's identity from the stamp.
+        if (penalty_term_)
+            out.reduction += "; penalty lattice merged into the query field, "
+                             "sha256 " +
+                             penalty_term_->digest +
+                             ", mu=" + std::to_string(penalty_term_->mu);
         return out;
     }
 
@@ -604,6 +639,10 @@ public:
 #else
             Arm == FieldArm::Pipelined && n != 0 ? ((n + 7) & ~uint64_t(7)) : n;
 #endif
+    }
+
+    const PenaltyTerm* penalty() const noexcept override {
+        return penalty_term_.get();
     }
 
     const ShapeFieldPreparationMetadata& preparation_metadata() const noexcept {
@@ -749,6 +788,7 @@ private:
 #endif
 
     FieldArm arm_;
+    std::shared_ptr<const PenaltyTerm> penalty_term_;
     FieldNaive32 field32_;
     FieldNaive16 field16_;
     ShapeFieldPreparationMetadata metadata_{};
@@ -769,30 +809,33 @@ ShapeEvaluatorConfig checked_config(const ShapeEvaluatorConfig& config,
 }  // namespace
 
 PreparedShapeEvaluatorHandle
-make_scalar_field_shape_evaluator(const ShapeEvaluatorConfig& config,
-                                  const Conformer& query_reduced,
-                                  ShapeQueryMetadata metadata) {
+make_scalar_field_shape_evaluator(
+    const ShapeEvaluatorConfig& config, const Conformer& query_reduced,
+    ShapeQueryMetadata metadata,
+    std::shared_ptr<const ShapePenaltyInput> penalty) {
     return std::make_shared<PreparedFieldShapeEvaluator>(
         checked_config(config, FieldArm::Scalar), query_reduced, metadata,
-        FieldArm::Scalar);
+        FieldArm::Scalar, std::move(penalty));
 }
 
 PreparedShapeEvaluatorHandle
-make_paired_channel_field_shape_evaluator(const ShapeEvaluatorConfig& config,
-                                          const Conformer& query_reduced,
-                                          ShapeQueryMetadata metadata) {
+make_paired_channel_field_shape_evaluator(
+    const ShapeEvaluatorConfig& config, const Conformer& query_reduced,
+    ShapeQueryMetadata metadata,
+    std::shared_ptr<const ShapePenaltyInput> penalty) {
     return std::make_shared<PreparedFieldShapeEvaluator>(
         checked_config(config, FieldArm::PairedChannel), query_reduced,
-        metadata, FieldArm::PairedChannel);
+        metadata, FieldArm::PairedChannel, std::move(penalty));
 }
 
 PreparedShapeEvaluatorHandle
-make_pipelined_field_shape_evaluator(const ShapeEvaluatorConfig& config,
-                                     const Conformer& query_reduced,
-                                     ShapeQueryMetadata metadata) {
+make_pipelined_field_shape_evaluator(
+    const ShapeEvaluatorConfig& config, const Conformer& query_reduced,
+    ShapeQueryMetadata metadata,
+    std::shared_ptr<const ShapePenaltyInput> penalty) {
     return std::make_shared<PreparedFieldShapeEvaluator>(
         checked_config(config, FieldArm::Pipelined), query_reduced, metadata,
-        FieldArm::Pipelined);
+        FieldArm::Pipelined, std::move(penalty));
 }
 
 // Per-library-conformer preparation, built once and reused across poses and
@@ -859,10 +902,133 @@ const FieldNaive32& shape_field_grid(const PreparedShapeEvaluator& evaluator) {
 // The single compiled field builder for both the prepared evaluator and the
 // legacy per-call route: one translation unit means one inlining/FMA
 // contraction decision, so both routes produce the same grid bits.
-void build_shape_field_grid(const float* query_reduced, int query_atoms,
+//
+// `noinline` is what makes that true rather than hoped for. The evaluator's
+// constructor is in this unit, so without it the compiler may inline this body
+// into the constructor and contract the arithmetic differently from the
+// out-of-line copy the legacy route calls; adding the penalty branch to the
+// constructor did exactly that and moved prepared-route field bits by one ulp.
+__attribute__((noinline)) void build_shape_field_grid(const float* query_reduced, int query_atoms,
                             float spacing, float padding, FieldNaive32& field) {
     field.g = plan_field(query_reduced, query_atoms, spacing, padding);
     build_field(query_reduced, nullptr, query_atoms, field.g, field);
+}
+
+// The merged field: the query's shape field with a penalty lattice subtracted
+// node by node. The penalty lattice is the master grid -- see the declaration
+// in shape_field_evaluator.hpp and the units note in penalty_lattice.hpp.
+void build_penalized_shape_field_grid(const float* query_reduced,
+                                      int query_atoms, float spacing,
+                                      float padding,
+                                      const ShapePenaltyInput& penalty,
+                                      FieldNaive32& merged,
+                                      PenaltyTerm& term) {
+    validate_penalty_input(penalty);
+    if (!(std::fabs(penalty.spacing - double(spacing)) <=
+          1e-5 * double(spacing)))
+        throw std::invalid_argument(
+            "penalty lattice spacing does not match the field spacing");
+    const double s = double(COORD_SCALE);
+    // The same expression plan_field uses, so the penalty's nodes and the query
+    // box's nodes share one spacing to the bit.
+    const double hs = double(spacing) * s;
+    const FieldGeometry box = plan_field(query_reduced, query_atoms, spacing,
+                                         padding);
+
+    // Per axis: the penalty lattice's origin and cell count, the query box's,
+    // and how many whole cells the merged lattice must add below and above the
+    // penalty lattice to cover the query box.
+    const double pen_origin[3] = {penalty.origin[0] * s, penalty.origin[1] * s,
+                                  penalty.origin[2] * s};
+    const double box_origin[3] = {double(box.ox), double(box.oy),
+                                  double(box.oz)};
+    const int box_cells[3] = {box.nx, box.ny, box.nz};
+    int add_lo[3], cells[3];
+    double origin[3];
+    for (int a = 0; a < 3; ++a) {
+        const int pen_cells = penalty.nodes[a] - 1;
+        const double box_hi = box_origin[a] + double(box_cells[a]) * hs;
+        const double pen_hi = pen_origin[a] + double(pen_cells) * hs;
+        const double below = (pen_origin[a] - box_origin[a]) / hs;
+        const double above = (box_hi - pen_hi) / hs;
+        // A 1e-6 cell slack keeps float rounding in the box edge from adding a
+        // whole spurious cell.
+        // Checked in double, before any conversion to int: a penalty lattice
+        // far from the query would otherwise overflow the cast (undefined).
+        constexpr double kMaxAddedCells = double(1 << 28);
+        if (!(below < kMaxAddedCells && above < kMaxAddedCells))
+            throw std::invalid_argument(
+                "penalty lattice lies too far from the query box to merge");
+        add_lo[a] = below > 1e-6 ? int(std::ceil(below - 1e-6)) : 0;
+        const int add_hi = above > 1e-6 ? int(std::ceil(above - 1e-6)) : 0;
+        cells[a] = add_lo[a] + pen_cells + add_hi;
+        origin[a] = pen_origin[a] - double(add_lo[a]) * hs;
+        if (!(std::isfinite(origin[a]) && std::isfinite(float(origin[a]))))
+            throw std::invalid_argument(
+                "merged penalty/query field origin is not representable");
+    }
+    const size_t node_counts[3] = {size_t(cells[0]) + 1, size_t(cells[1]) + 1,
+                                   size_t(cells[2]) + 1};
+    if (!field_node_counts_representable(node_counts))
+        throw std::invalid_argument(
+            "merged penalty/query field dimensions, strides, or allocation "
+            "size are not representable");
+
+    FieldGeometry g;
+    g.hs = float(hs);
+    g.inv_hs = float(1.0 / hs);
+    g.ox = float(origin[0]);
+    g.oy = float(origin[1]);
+    g.oz = float(origin[2]);
+    g.nx = cells[0];
+    g.ny = cells[1];
+    g.nz = cells[2];
+    build_field(query_reduced, nullptr, query_atoms, g, merged);
+
+    // The penalty alone, on its own (unextended) lattice: nodes
+    // [W/PREF, grad_u (W/PREF)] in the reduced frame, mu not applied.
+    FieldGeometry gp;
+    gp.hs = g.hs;
+    gp.inv_hs = g.inv_hs;
+    gp.ox = float(pen_origin[0]);
+    gp.oy = float(pen_origin[1]);
+    gp.oz = float(pen_origin[2]);
+    gp.nx = penalty.nodes[0] - 1;
+    gp.ny = penalty.nodes[1] - 1;
+    gp.nz = penalty.nodes[2] - 1;
+    term.field.g = gp;
+    term.field.v.assign(gp.nodes() * 4 + gp.zero_tail_floats(), 0.0f);
+#if defined(__aarch64__)
+    term.field.prepare_neon_offsets32();
+#endif
+    const float value_scale = 1.0f / SHAPE_PREFACTOR;
+    const float gradient_scale = float(1.0 / (double(SHAPE_PREFACTOR) * s));
+    const int pnx = penalty.nodes[0], pny = penalty.nodes[1],
+              pnz = penalty.nodes[2];
+    const float mu = penalty.mu;
+    for (int iz = 0; iz < pnz; ++iz)
+        for (int iy = 0; iy < pny; ++iy)
+            for (int ix = 0; ix < pnx; ++ix) {
+                const size_t k =
+                    (size_t(iz) * size_t(pny) + size_t(iy)) * size_t(pnx) +
+                    size_t(ix);
+                float node[4];
+                node[0] = penalty.values[k] * value_scale;
+                for (int c = 0; c < 3; ++c)
+                    node[1 + c] = penalty.gradients[3 * k + size_t(c)] *
+                                  gradient_scale;
+                float* t = &term.field.v[k * 4];
+                float* m = &merged.v[(((size_t(iz + add_lo[2]) *
+                                            size_t(g.nodes_y()) +
+                                        size_t(iy + add_lo[1])) *
+                                           size_t(g.nodes_x())) +
+                                      size_t(ix + add_lo[0])) *
+                                     4];
+                for (int c = 0; c < 4; ++c) {
+                    t[c] = node[c];
+                    m[c] -= mu * node[c];
+                }
+            }
 }
 
 }  // namespace cpu

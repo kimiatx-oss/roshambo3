@@ -287,7 +287,7 @@ def test_the_native_sink_checks_rows_at_the_margin_it_is_given(margin, refused):
     sink = ext.make_worker_local_topk_block_row_sink(
         collector, 0, 10, 2, self_overlap_bound_margin=margin)
     assert sink.self_overlap_bound_margin == margin
-    values = np.zeros((2, 20), np.float32)
+    values = np.zeros((2, scores_module.N_SCORE_COLUMNS), np.float32)
     values[:, scores_module.SELF_OVERLAP_QUERY] = 100.0
     values[:, scores_module.SELF_OVERLAP_LIBRARY] = 100.0
     values[1, scores_module.OVERLAP_VOLUME] = 120.0   # 20% past the bound

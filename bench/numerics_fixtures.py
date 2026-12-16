@@ -89,7 +89,27 @@ def uniform_feature_weights(fdef_text):
     return definitions
 
 
-def from_molecule(mol, name: str) -> AlignmentFixture:
+def panel_fdef(data: Path = DATA) -> tuple:
+    """``(text, sha256)`` of the ``BaseFeatures.fdef`` that defines this panel's chemistry.
+
+    The manifest names the text the panel's features and receipts were captured with
+    (``feature_policy.fdef_sha256``). When roshambo3 ships that text it is used, so the
+    panel does not depend on which RDKit is installed: RDKit changed the definition's
+    acceptor patterns in 2026.09.3, and the evidence is bound to the bytes, not to a
+    release name. Otherwise (a panel being regenerated, a text not yet shipped) the
+    installed RDKit's file is used, as before."""
+    from rdkit import RDConfig
+    from roshambo3 import definitions
+
+    named = json.loads((data / "manifest.json").read_text())["feature_policy"].get("fdef_sha256")
+    text = definitions.shipped_text(named) if named else None
+    if text is None:
+        raw = Path(RDConfig.RDDataDir, "BaseFeatures.fdef").read_bytes()
+        return raw.decode("utf-8"), hashlib.sha256(raw).hexdigest()
+    return text, named
+
+
+def from_molecule(mol, name: str, fdef_text: str | None = None) -> AlignmentFixture:
     """Keep explicit source H for feature typing; shape uses heavy atoms only.
 
     No AddHs, protonation/tautomer change, embedding, or force-field minimization.
@@ -99,9 +119,10 @@ def from_molecule(mol, name: str) -> AlignmentFixture:
     from rdkit import RDConfig
     from rdkit.Chem import ChemicalFeatures
 
-    fdef_path=Path(RDConfig.RDDataDir) / "BaseFeatures.fdef"
-    definitions=uniform_feature_weights(fdef_path.read_text())
-    factory = ChemicalFeatures.BuildFeatureFactory(str(fdef_path))
+    if fdef_text is None:                   # a direct caller: the installed RDKit's definition
+        fdef_text = Path(RDConfig.RDDataDir, "BaseFeatures.fdef").read_text()
+    definitions=uniform_feature_weights(fdef_text)
+    factory = ChemicalFeatures.BuildFeatureFactoryFromString(fdef_text)
     positions = np.asarray(mol.GetConformer().GetPositions(), dtype=np.float64)
     if not np.isfinite(positions).all():
         raise ValueError("source atom coordinates must be finite")
@@ -138,7 +159,7 @@ def load_panel(data: Path = DATA) -> list[AlignmentFixture]:
         mols = list(Chem.SDMolSupplier(str(path), removeHs=False))
         if len(mols) != 1 or mols[0] is None:
             raise ValueError(f"expected one sanitized molecule: {path}")
-        panel.append(from_molecule(mols[0], entry["name"]))
+        panel.append(from_molecule(mols[0], entry["name"], fdef_text=panel_fdef(data)[0]))
     return panel
 
 
@@ -280,7 +301,7 @@ def summarize_endpoints(fixture, objective, endpoints, *, starts=128,
 
 def fixture_binding(fixture, data=DATA):
     """Bind scientific evidence to the exact current source and live chemistry."""
-    from rdkit import RDConfig, rdBase
+    from rdkit import rdBase
     def digest_array(array, dtype):
         a = np.asarray(array, dtype=dtype)
         return hashlib.sha256(json.dumps(list(a.shape)).encode() + a.tobytes(order="C")).hexdigest()
@@ -301,7 +322,7 @@ def fixture_binding(fixture, data=DATA):
             "interaction_p_sha256":digest_array(fixture.interaction_p,"<f8"),
             "feature_atom_ids_sha256":hashlib.sha256(json.dumps(fixture.feature_atom_ids).encode()).hexdigest(),
             "rdkit_version":rdBase.rdkitVersion,
-            "fdef_sha256":hashlib.sha256(Path(RDConfig.RDDataDir,"BaseFeatures.fdef").read_bytes()).hexdigest(),
+            "fdef_sha256":panel_fdef(data)[1],
             "protocol_sha256":hashlib.sha256((data / "protocol.json").read_bytes()).hexdigest(),
             "protocol_settings":protocol(data)}
 

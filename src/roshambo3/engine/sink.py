@@ -1,7 +1,7 @@
 """What happens to scores.
 
 ``Sink`` is the engine's second extension point, and the boundary is narrow: a
-device pointer to the ``[n_rows, 20]`` score block the kernel just wrote, plus
+device pointer to the ``[n_rows, N_SCORE_COLUMNS]`` score block the kernel just wrote, plus
 the maps from output row to (query, library) and the block's ``gid_base``. That is
 the same contract ``topk_add_block`` already takes, which is why adding a sink is
 cheap.
@@ -137,7 +137,7 @@ class TopK:
         return self._state.thresholds()
 
     def finalize(self) -> list[tuple[np.ndarray, np.ndarray]]:
-        """``[(scores[n, 20], gids[n])]`` per query, in canonical order."""
+        """``[(scores[n, N_SCORE_COLUMNS], gids[n])]`` per query, in canonical order."""
         if self._state is None:
             return []
         return list(self._state.result(self._device_id))
@@ -149,6 +149,11 @@ class TopK:
 
         This is what makes multi-GPU a host-side concern. Top-N lists were
         measured to merge correctly even across heterogeneous hardware.
+
+        It takes bare result arrays, so it can check neither the ranking column
+        nor the similarity the parts were scored under: a Tversky list and a
+        Tanimoto list merge here without complaint and the result is ordered by
+        neither. :meth:`merge_sinks` has the sinks, and refuses both.
 
         ``rank_col`` **must match the column the parts were ranked on**. It
         cannot be inferred from the arrays -- every part carries all the score
@@ -200,6 +205,30 @@ class TopK:
             raise ValueError(
                 f"these sinks ranked on different columns ({sorted(cols)}), so "
                 f"their results are not a single ranking and cannot be merged.")
+        # The same argument one step further on. Two sinks can agree on the
+        # column and still hold different QUANTITIES in it, because the ratio
+        # columns do not record which similarity produced them -- so merging a
+        # Tversky partition into a Tanimoto one yields a list ordered by
+        # neither, with nothing in the arrays to show it.
+        sims = {(getattr(s, "similarity", "tanimoto"),
+                 getattr(s, "tversky_weight", None)) for s in sinks}
+        if len(sims) != 1:
+            pretty = sorted(f"{n}" + (f"(X={w})" if w is not None else "")
+                            for n, w in sims)
+            raise ValueError(
+                f"these sinks scored different similarities ({', '.join(pretty)}), "
+                f"so their scores are not comparable and the merged list would "
+                f"be ordered by neither.")
+        # And the penalty: a wall (or a different weight) subtracts from the
+        # cross overlap, so columns 0, 1 and 3 are different quantities with and
+        # without one. mu = 0 is the baseline and stamps as None.
+        pens = {getattr(s, "penalty", None) for s in sinks}
+        if len(pens) != 1:
+            pretty = sorted("no penalty" if p is None else p for p in pens)
+            raise ValueError(
+                f"these sinks were scored under different penalty fields "
+                f"({'; '.join(pretty)}), so their scores are not comparable and "
+                f"the merged list would be ordered by neither.")
         ks = {s.k for s in sinks}
         if k is None:
             if len(ks) != 1:
@@ -218,8 +247,20 @@ class TopK:
                 f"retained, so the merged list cannot be the true global "
                 f"top-{k}: a molecule ranked {min(ks) + 1}st within its own "
                 f"partition was already discarded there.")
-        return TopK.merge([s.finalize() for s in sinks], k,
-                          rank_col=cols.pop())
+        parts = [s.finalize() for s in sinks]
+        empty = [i for i, part in enumerate(parts) if len(part) == 0]
+        if empty and len(empty) != len(parts):
+            raise ValueError(
+                f"sink(s) {empty} of the {len(parts)} passed to merge_sinks hold "
+                "no queries at all, while the others do. A sink given to a "
+                "cpu_worker run is only a REQUEST (k, rank column, level): that "
+                "route returns its results directly and leaves the sink "
+                "untouched, so there is nothing in it to merge. Merge the "
+                "returned results with TopK.merge(parts, k, rank_col=...) "
+                "instead -- which takes bare arrays and so cannot check the "
+                "similarity or the penalty they were scored under; keep that "
+                "provenance yourself.")
+        return TopK.merge(parts, k, rank_col=cols.pop())
 
 
 
@@ -505,7 +546,7 @@ class MoleculeTopK:
         return self._state.thresholds()
 
     def finalize(self) -> list[tuple[np.ndarray, np.ndarray]]:
-        """``[(scores[n, 20], winning_gids[n])]`` per query, canonical order.
+        """``[(scores[n, N_SCORE_COLUMNS], winning_gids[n])]`` per query, canonical order.
 
         Raises if the screen ended in the middle of a molecule: that molecule is
         absent from this answer and the partition that continues it would emit
@@ -539,7 +580,7 @@ class MoleculeTopK:
 class DenseResult:
     """The full score matrix, with the mapping to conformers made explicit.
 
-    ``scores`` is ``[n_queries, n_conformers, 20]`` and ``gids`` is
+    ``scores`` is ``[n_queries, n_conformers, N_SCORE_COLUMNS]`` and ``gids`` is
     ``[n_conformers]``, so ``scores[q, i]`` is the score of query ``q`` against
     the conformer whose global id is ``gids[i]``. Both are needed: a screen may
     cover a subset of a corpus, in which case ``gids`` is not ``arange``.
@@ -560,8 +601,8 @@ class DenseScores:
     that the matrix itself is the deliverable.
 
     It necessarily re-introduces the device-to-host copy the top-K exists to
-    avoid, so it carries a size guard. A score row is 80 B, so a 1e6-conformer
-    corpus against 8 queries is 6.4 GB -- which is why the limit is a limit and
+    avoid, so it carries a size guard. A score row is 84 B, so a 1e6-conformer
+    corpus against 8 queries is 0.67 GB -- which is why the limit is a limit and
     not a warning. Raise ``max_bytes`` deliberately, having decided the copy is
     what you want.
 
@@ -569,7 +610,7 @@ class DenseScores:
     launch writes rows query-major within its own block, so naively
     concatenating blocks gives block-major-then-query-major, which is neither
     corpus order nor query order. :class:`DenseResult` therefore reassembles
-    into an explicit ``[n_queries, n_conformers, 20]`` rather than handing back
+    into an explicit ``[n_queries, n_conformers, N_SCORE_COLUMNS]`` rather than handing back
     a flat array whose ordering has to be reasoned about.
     """
 

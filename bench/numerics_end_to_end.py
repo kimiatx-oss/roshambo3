@@ -267,6 +267,11 @@ def validate_result(panel, qs, result, *, mode="shape", transform="arbitrary", r
                 args["library_color"], args["library_types"], qs.interaction_r, qs.interaction_p, args["mixing"])
             bound = residual_bounds(a, moved, contract=contract, **args)
             for name, column in S.COLUMN_INDEX.items():
+                if name == "penalty_overlap":
+                    # No penalty field in this run: the reference has no such
+                    # term and the column is exactly zero.
+                    assert row[column] == 0.0, (qi, int(gid), name, float(row[column]))
+                    continue
                 assert abs(float(row[column])-expected[name]) <= bound[name], (
                     qi, int(gid), name, float(row[column]), expected[name], bound[name])
             if int(gid) == panel.base_gids[qi]:

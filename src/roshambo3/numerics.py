@@ -888,7 +888,7 @@ RESULT_INVARIANT_RTOL = 1e-3
 
 
 def check_result_invariants(scores, *, rtol: float = RESULT_INVARIANT_RTOL):
-    """Check an ``[n, 20]`` score block against what a correct result must obey.
+    """Check an ``[n, N_SCORE_COLUMNS]`` score block against what a correct result must obey.
 
     Two invariants, chosen because they are cheap and because neither can be
     satisfied by a kernel that agrees with a reference implementation *for the
@@ -911,7 +911,7 @@ def check_result_invariants(scores, *, rtol: float = RESULT_INVARIANT_RTOL):
     that. An invariant can.
 
     Args:
-        scores: ``[n, 20]`` float32 block, or anything broadcastable to it.
+        scores: ``[n, N_SCORE_COLUMNS]`` float32 block, or anything broadcastable to it.
         rtol: relative slack; see :data:`RESULT_INVARIANT_RTOL`.
 
     Returns:
@@ -965,14 +965,27 @@ def check_result_invariants(scores, *, rtol: float = RESULT_INVARIANT_RTOL):
         if not live.any():
             continue
         bound = np.sqrt(v_aa[live] * v_bb[live])
-        violated = v_ab[live] > bound * (1.0 + rtol)
+        v_chk = v_ab[live]
+        if name == "shape":
+            # A penalized shape row reports V' = V - mu*E (column 3), which is
+            # legitimately negative where the penalty exceeds the overlap. The
+            # unpenalized overlap V = V' + mu*E (column 20) is what a sum of
+            # positive Gaussians bounds, so that is what is checked, and the
+            # penalty volume itself can only be non-negative.
+            penalty = s[live, cols.PENALTY_OVERLAP]
+            if (penalty < 0.0).any():
+                problems.append(
+                    f"{int((penalty < 0.0).sum())} row(s) report a negative "
+                    f"penalty volume, which a non-negative penalty cannot produce")
+            v_chk = v_chk + penalty
+        violated = v_chk > bound * (1.0 + rtol)
         if violated.any():
             j = int(np.flatnonzero(violated)[0])
             problems.append(
                 f"{int(violated.sum())} row(s) violate Cauchy-Schwarz on the "
-                f"{name} channel: V_AB = {v_ab[live][j]:.6g} exceeds "
+                f"{name} channel: V_AB = {v_chk[j]:.6g} exceeds "
                 f"sqrt(V_AA*V_BB) = {bound[j]:.6g}")
-        if (v_ab[live] < -rtol * bound).any():
+        if (v_chk < -rtol * bound).any():
             problems.append(
                 f"row(s) report a negative {name} overlap, which a sum of "
                 f"positive Gaussians cannot produce")

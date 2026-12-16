@@ -70,7 +70,7 @@ verdict = M.accept(rep, base_primary=baseline_rep,
 ```
 
 `gold` and `cand` are `[n_query, n_target]` score matrices (column 1,
-`T_shape`, of the 20-column score row -- see `roshambo3.scores`). Everything else is derived.
+`T_shape`, of the 21-column score row -- see `roshambo3.scores`). Everything else is derived.
 
 ### The surface, by what you are asking
 

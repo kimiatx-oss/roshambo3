@@ -104,6 +104,15 @@ def source_content_hash(root: Path) -> str:
         h.update(b"\0")
         h.update(_sha256_file(f).encode())
         h.update(b"\0")
+    # The score row layout header is shared by every backend subtree and lives
+    # beside them (backend/score_layout.h), so it is in none of them: fold it
+    # into each, or a change to the row width would compile into a binary whose
+    # stamp did not move.
+    shared = root.parent / "score_layout.h"
+    if shared.is_file():
+        h.update(b"../score_layout.h\0")
+        h.update(_sha256_file(shared).encode())
+        h.update(b"\0")
     return h.hexdigest()
 
 
@@ -144,7 +153,14 @@ def git_provenance(repo: Path, subtree: str = CUDA_SRC_RELATIVE,
     sha = sha.strip()
     rc_tree, tree = _git(repo, "rev-parse", f"HEAD:{subtree}")
     tree = tree.strip()
-    rc_status, status = _git(repo, "status", "--porcelain", "--", subtree)
+    # The shared score-layout header sits beside the backend subtrees, in none of
+    # them, but every one is compiled against it: an uncommitted edit to it makes
+    # the build dirty too.
+    paths = [subtree]
+    shared = (repo / subtree).parent / "score_layout.h"
+    if shared.is_file():
+        paths.append(shared.relative_to(repo).as_posix())
+    rc_status, status = _git(repo, "status", "--porcelain", "--", *paths)
     if rc_status != 0:
         dirty, files = DIRTY_UNKNOWN, []
     else:

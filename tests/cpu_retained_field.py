@@ -38,7 +38,7 @@ def shape_then_rescore(cpu, query, coords, counts, vaa=None, *, rescore=False,
             query.coords, query.types, query.n_real, coords, counts, pq, pl,
             query.interaction_r, query.interaction_p, rows, .5,
             False, diagnostic, False, 0)
-        if not np.array_equal(rows[:, 9:20], shaped[:, 9:20]):
+        if not np.array_equal(rows[:, 9:], shaped[:, 9:]):
             raise RuntimeError("color rescore changed winning shape pose")
     if diagnostic:
         return rows, {"shape_phases": shape_phases,

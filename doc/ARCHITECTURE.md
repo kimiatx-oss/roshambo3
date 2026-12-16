@@ -63,8 +63,12 @@ paths have their own pose and final-score contract tests.
 The overlap gradient accumulated by the scoring kernels is **negated**, so
 subtracting it ascends overlap. Production gradients use reduced coordinates
 and are normalized by the channel's self-overlap sum `S_AA + S_BB`.
-Combination optimization additionally weights the channels by the Tanimoto
-derivatives and mixing parameter. The unit-magnitude negative-gradient check in
+Combination optimization additionally weights the channels by the derivative
+`dT/dC` of the reported similarity and the mixing parameter. On the CPU that
+weight is applied to raw overlap derivatives; on CUDA and Metal the gradients
+arrive already divided by the channel's `S_AA + S_BB`, so the weight applied
+there is the residual `dT/dC` times that sum -- `(sum/den)^2` for the
+Tanimoto and `sum/den` for a Tversky, not a square. The unit-magnitude negative-gradient check in
 `tests/test_reference.py` uses an unnormalized diagnostic call, not the production
 normalization. Rotation components are space-frame half-angle generators from
 cross products, not derivatives with respect to four independent quaternion
@@ -144,6 +148,13 @@ also supported. See [configuration](../src/roshambo3/engine/config.py),
 [CPU color fields](../src/roshambo3/backend/cpu.py), and
 [Metal policy](../src/roshambo3/backend/metal.py).
 
+**A penalty field is merged into the query shape field.** A repulsive lattice
+(`PENALTY_FIELD.md`) is subtracted node by node from the query field, so the
+search samples one lattice and no sampler changes, and the reported shape
+overlap subtracts the penalty at the winning pose. It is supported on the CPU
+worker route and on the CUDA field search (and on Metal, unvalidated on
+hardware), and refused by name elsewhere.
+
 Color fields and approximate optimizer exponentials affect search only. Normal
 reported shape and color scores use accurate analytic pair sums at the selected
 pose. "Exact" here distinguishes analytic final scoring from search
@@ -217,12 +228,12 @@ the backend can consume its device score block directly and pass `None` to
 
 `Engine.make_topk` chooses the appropriate backend implementation, including
 Metal's device reducer. `DenseScores` assembles a
-`[n_queries, n_conformers, 20]` result in corpus order. It does not simply
+`[n_queries, n_conformers, 21]` result in corpus order. It does not simply
 concatenate the query-major rows from successive blocks.
 
 ### Score collection by backend
 
-On CUDA, scoring writes a device `[n_rows, 20]` block. A separate grid-stride
+On CUDA, scoring writes a device `[n_rows, 21]` block. A separate grid-stride
 top-K kernel reads it, admits rows above a running threshold with one
 `atomicAdd`, and periodically reselects with two stable radix sorts. Dense
 launches derive query/library row mappings from the launch dimensions; sparse
@@ -261,13 +272,13 @@ reported fallback statistics distinguish those routes.
 
 ## The score row
 
-A result row is fixed at 20 float32 columns (80 bytes): 9 scalars, 7 pose
-parameters, and the start-mode quaternion. The pose represents six rigid-body
+A result row is fixed at 21 float32 columns (84 bytes): 9 scalars, 7 pose
+parameters, the start-mode quaternion, and the penalty column. The pose represents six rigid-body
 degrees of freedom using a unit quaternion and three translation components.
 
 | cols | contents |
 |---|---|
-| 0-2 | tanimoto: combination, shape, color |
+| 0-2 | similarity: combination, shape, color (Tanimoto by default; [a Tversky on request](../USER_GUIDE.md#choosing-a-similarity)) |
 | 3-4 | overlap volume `V_AB`, overlap color |
 | 5-8 | self-overlaps: `V_AA`, `V_BB`, color query, color fit |
 | 9-12 | pose quaternion |

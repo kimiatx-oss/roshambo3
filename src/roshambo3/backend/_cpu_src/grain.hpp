@@ -437,6 +437,11 @@ optimize_pair_grain(Tag d, Grain grain, const Conformer& a, const Conformer& b,
     best.s_aa = s_aa;
     best.s_bb = s_bb;
     best.tanimoto_shape = -1.0f;
+    // Selection on the raw overlap; see NUMERICS_POLICY section 4i. `s_aa +
+    // s_bb` is constant across this pair's starts, so the ratio is strictly
+    // increasing in the overlap and the orderings coincide.
+    float best_sel = -1.0f;  // below any real overlap, which is non-negative
+    bool have_start = false;
 
     const float gnorm = 1.0f / (s_aa + s_bb);
     const int n_starts = start_count(start_mode);
@@ -487,12 +492,12 @@ optimize_pair_grain(Tag d, Grain grain, const Conformer& a, const Conformer& b,
             if (census) ++census->optimizer_steps;
         }
 
-        const float den = s_aa + s_bb - s_ab;
-        const float ts = (den > 0.0f) ? (s_ab / den) : 0.0f;
-        if (ts > best.tanimoto_shape) {
-            best.tanimoto_shape = ts;
+        if (s_ab > best_sel) {
+            best_sel = s_ab;
             best.s_ab = s_ab;
             best.best_start = n;
+            best.started = true;
+            have_start = true;
             float q_conj[4] = {q_start[0], -q_start[1], -q_start[2],
                                -q_start[3]};
             quat_mul(q, q_conj, best.pose_q);
@@ -500,6 +505,10 @@ optimize_pair_grain(Tag d, Grain grain, const Conformer& a, const Conformer& b,
                 best.pose_t[k] = t[k] / COORD_SCALE;
         }
         if (census) ++census->starts;
+    }
+    if (have_start) {
+        const float den = s_aa + s_bb - best.s_ab;
+        best.tanimoto_shape = (den > 0.0f) ? (best.s_ab / den) : 0.0f;
     }
     if (census) ++census->pairs;
     return best;

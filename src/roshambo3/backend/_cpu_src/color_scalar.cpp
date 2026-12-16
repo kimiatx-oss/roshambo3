@@ -72,7 +72,9 @@
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
+#include <array>
 #include "final_selection_policy.hpp"
+#include "similarity.hpp"
 
 #include <atomic>
 #include <algorithm>
@@ -1320,12 +1322,10 @@ py::dict color_arm_stamp(int grain) {
 // Combo weighting: the reported score and the direction that ascends it.
 // =========================================================================
 //
-// Tanimoto V_AB / (V_AA + V_BB - V_AB), defined as 0 when the denominator is
-// not positive (two empty color sides give 0/0).
-double tanimoto(double cross, double self_a, double self_b) {
-    const double den = self_a + self_b - cross;
-    return den > 0.0 ? cross / den : 0.0;
-}
+// The reported ratio and its derivative both come from similarity.hpp, which
+// is the single definition of what a similarity IS here: three denominator
+// coefficients, Tanimoto at (1, 1, -1). The local `tanimoto` helper this file
+// used to carry was that same expression with the coefficients baked in.
 
 // channel_weight is dT/dV_AB for T = V_AB / (V_AA + V_BB - V_AB), guarded like
 // tanimoto:
@@ -1335,10 +1335,9 @@ double tanimoto(double cross, double self_a, double self_b) {
 // The two independent dT/dV weights. get_gradient(..., gnorm=1) and
 // color_value_gradient both return RAW negative overlap derivatives in the
 // same six pose coordinates, so there is no hidden legacy 1/(AA+BB) factor.
-double channel_weight(double cross, double self_a, double self_b) {
-    const double sum = self_a + self_b;
-    const double den = sum - cross;
-    return den > 0.0 ? sum / (den * den) : 0.0;
+double channel_weight(const Similarity& sim, double cross, double self_a,
+                      double self_b) {
+    return similarity_weight(sim, cross, self_a, self_b);
 }
 
 // Descent direction of the reported combo score T_combo = (1 - mixing) *
@@ -1349,9 +1348,9 @@ double channel_weight(double cross, double self_a, double self_b) {
 void mixed_descent(const float shape_g[7], float shape_cross, float shape_aa,
                    float shape_bb, const ColorEvaluation& color,
                    double color_aa, double color_bb, float mixing,
-                   float out[7]) {
-    const double ws = channel_weight(shape_cross, shape_aa, shape_bb);
-    const double wc = channel_weight(color.value, color_aa, color_bb);
+                   float out[7], const Similarity& sim) {
+    const double ws = channel_weight(sim, shape_cross, shape_aa, shape_bb);
+    const double wc = channel_weight(sim, color.value, color_aa, color_bb);
     out[0] = 0.0f;
     for (int k = 1; k < 7; ++k)
         out[k] = float((1.0 - mixing) * ws * shape_g[k] +
@@ -2266,6 +2265,14 @@ prepare_color_field_handle(py::array_t<float, py::array::c_style> qc,
     return handle;
 }
 
+// The combo color field geometry is fixed, and was fixed before it stopped
+// being a parameter: optimize_scalar_combo's only caller passed these two
+// literals, identical to the pybind defaults it also carried, and
+// cpu.prepare_color_fields documents the geometry as fixed. Two positional
+// slots that carried no caller intent.
+constexpr double kComboColorFieldSpacingAngstrom = 0.5;
+constexpr double kComboColorFieldPaddingAngstrom = 4.0;
+
 struct ComboColorFieldState {
     std::vector<int> backend_codes;
     std::vector<std::vector<int>> backend_codes_by_query;
@@ -2507,7 +2514,6 @@ py::tuple optimize_scalar_combo(
     py::array_t<float, py::array::c_style> p, int steps, float lr_q, float lr_t,
     int start_mode, float mixing, bool with_census, bool with_timers,
     int color_grain, py::object color_field_backends,
-    double color_field_spacing, double color_field_padding,
     py::object prepared_color_fields, int shape_backend, int shape_grain,
     int shape_width, float shape_field_spacing, float shape_field_padding,
     py::object prepared_shape_evaluators, int threads, bool with_worker_timers,
@@ -2519,8 +2525,35 @@ py::tuple optimize_scalar_combo(
     std::shared_ptr<ComboRowSink> row_sink, bool return_dense,
     bool with_library_self_timers, bool factor_canonical_torque,
     const std::string& optimizer_exp_mode, bool canonical_color_kernel,
-    const std::string& final_start_policy) {
+    const std::string& final_start_policy,
+    // Optional knobs by name, the design interface.cpp already uses for its
+    // three shape entry points. A new scoring knob rides here rather than
+    // becoming positional slot 45 of a list that is mostly floats and bools,
+    // where a misordering type-checks and shifts a score silently. Unknown
+    // keys are refused, not ignored: an ignored knob is a silent wrong answer.
+    const py::kwargs& kw) {
     const bool winner_policy = resolve_final_start_policy(final_start_policy);
+
+    // Which similarity the reported ratios are, and which derivative the mixed
+    // descent direction weights each channel by. Absent means the shipped
+    // Tanimoto, whose literal expression similarity.hpp preserves.
+    Similarity sim;
+    for (auto item : kw) {
+        const auto key = item.first.cast<std::string>();
+        if (key != "similarity_coefficients")
+            throw std::invalid_argument(
+                "optimize_scalar_combo does not know the knob '" + key +
+                "'. Refused rather than ignored: an ignored knob is a silent "
+                "wrong answer.");
+    }
+    if (kw.contains("similarity_coefficients") &&
+        !kw["similarity_coefficients"].is_none()) {
+        const auto w = kw["similarity_coefficients"].cast<std::array<double, 3>>();
+        sim.wa = float(w[0]);
+        sim.wb = float(w[1]);
+        sim.wc = float(w[2]);
+        sim.tanimoto = (w[0] == 1.0 && w[1] == 1.0 && w[2] == -1.0);
+    }
     const auto requested_exponential =
         parse_optimizer_exp_mode(optimizer_exp_mode);
     bool unclamped_is_safe = false;
@@ -2768,8 +2801,9 @@ py::tuple optimize_scalar_combo(
     const int field_validation_grain =
         is_color_start_grain(color_grain) ? 11 : color_grain;
     ComboColorFieldState color_field_state = prepare_combo_color_field_state(
-        nf, field_validation_grain, color_field_backends, color_field_spacing,
-        color_field_padding, prepared_color_fields, qc, qt, qn, r, p);
+        nf, field_validation_grain, color_field_backends,
+        kComboColorFieldSpacingAngstrom, kComboColorFieldPaddingAngstrom,
+        prepared_color_fields, qc, qt, qn, r, p);
     const bool use_color_fields = color_field_state.use_color_fields;
     const std::vector<int>& field_backend_codes =
         color_field_state.backend_codes;
@@ -3050,8 +3084,8 @@ py::tuple optimize_scalar_combo(
     {
         py::gil_scoped_release nogil;
         build_combo_color_field_state(color_field_state, qv, qs, mat,
-                                      color_field_spacing, color_field_padding,
-                                      stats);
+                                      kComboColorFieldSpacingAngstrom,
+                                      kComboColorFieldPaddingAngstrom, stats);
     }
     const std::vector<std::shared_ptr<ColorFieldBundle>>& field_bundles =
         color_field_state.bundles;
@@ -3307,6 +3341,20 @@ py::tuple optimize_scalar_combo(
                              size_t(li[row]), mutable_row(worker, row),
                              size_t(N_SCORE_COLUMNS));
     };
+    // The penalty field's share of the shape overlap for query row `ai` at a
+    // pose: mu * E in reduced overlap units, 0 when the row carries no penalty
+    // (doc/PENALTY_FIELD.md). The search already samples the merged field, so
+    // this is only the EXACT, reported side: every exact shape overlap below
+    // subtracts it, so selection among starts and the written row both see the
+    // penalized overlap, never the stock one.
+    auto penalty_share = [&](size_t ai_row, const Conformer& lib,
+                             const float m[9], const float t[3]) -> float {
+        const PenaltyTerm* term =
+            shape_evaluator_set
+                ? shape_evaluator_set->evaluators[ai_row]->penalty()
+                : nullptr;
+        return term ? term->mu * penalty_overlap_sum(*term, lib, m, t) : 0.0f;
+    };
     // Legacy-pose winner record. Score columns (roshambo3/scores.py): 0 combo
     // Tanimoto, 1 shape Tanimoto, 2 color Tanimoto, 3 shape overlap (with
     // SHAPE_PREFACTOR), 4 color overlap, 5-8 self overlaps (query shape,
@@ -3327,7 +3375,8 @@ py::tuple optimize_scalar_combo(
             m[k] *= COORD_SCALE;
         float tscaled[3] = {best_t[0] * COORD_SCALE, best_t[1] * COORD_SCALE,
                             best_t[2] * COORD_SCALE};
-        const float sab = pair_overlap_at_pose(a, b, m, tscaled, nullptr);
+        const float pen_s = penalty_share(ai, b, m, tscaled);
+        const float sab = pair_overlap_at_pose(a, b, m, tscaled, nullptr) - pen_s;
         const auto posed = pose_color(lv[bi], ls, best_q, best_t);
         const double cab =
             overlap(qv[ai], lv[bi], mat, qs, ls, posed.data(),
@@ -3339,8 +3388,8 @@ py::tuple optimize_scalar_combo(
         float* o = mutable_row(worker, row);
         for (int k = 0; k < N_SCORE_COLUMNS; ++k)
             o[k] = 0.0f;
-        o[1] = float(tanimoto(sab, saa[ai], sbb[bi]));
-        o[2] = float(tanimoto(cab, caa[ai], cbb[bi]));
+        o[1] = float(similarity_ratio_f64(sim, sab, saa[ai], sbb[bi]));
+        o[2] = float(similarity_ratio_f64(sim, cab, caa[ai], cbb[bi]));
         o[0] = (1.0f - mixing) * o[1] + mixing * o[2];
         o[3] = SHAPE_PREFACTOR * sab;
         o[4] = float(cab);
@@ -3353,6 +3402,7 @@ py::tuple optimize_scalar_combo(
         for (int k = 0; k < 3; ++k)
             o[13 + k] = best_t[k];
         o[16] = 1.0f;
+        o[R3_COL_PENALTY_OVERLAP] = SHAPE_PREFACTOR * pen_s;
         if (with_census) winners[row] = best_start;
         emit_final_row(worker, row);
     };
@@ -3365,14 +3415,15 @@ py::tuple optimize_scalar_combo(
     // quaternion.
     auto write_winner_shared = [&](int worker, size_t row, size_t ai, size_t bi,
                                    const PreparedReducedPose& pose,
-                                   int best_start, float sab, double cab) {
+                                   int best_start, float sab, double cab,
+                                   float pen_s = 0.0f) {
         if (!shared_pose_mode)
             throw std::invalid_argument("shared winner lacks prepared pose");
         float* o = mutable_row(worker, row);
         for (int k = 0; k < N_SCORE_COLUMNS; ++k)
             o[k] = 0.0f;
-        o[1] = float(tanimoto(sab, saa[ai], sbb[bi]));
-        o[2] = float(tanimoto(cab, caa[ai], cbb[bi]));
+        o[1] = float(similarity_ratio_f64(sim, sab, saa[ai], sbb[bi]));
+        o[2] = float(similarity_ratio_f64(sim, cab, caa[ai], cbb[bi]));
         o[0] = (1.0f - mixing) * o[1] + mixing * o[2];
         o[3] = SHAPE_PREFACTOR * sab;
         o[4] = float(cab);
@@ -3385,6 +3436,7 @@ py::tuple optimize_scalar_combo(
         for (int k = 0; k < 3; ++k)
             o[13 + k] = pose.translation[k] / COORD_SCALE;
         o[16] = 1.0f;
+        o[R3_COL_PENALTY_OVERLAP] = SHAPE_PREFACTOR * pen_s;
         if (with_census) winners[row] = best_start;
         emit_final_row(worker, row);
     };
@@ -3874,7 +3926,7 @@ py::tuple optimize_scalar_combo(
                         mixed_descent(gs[lane], sab[lane], saa[ai[lane]],
                                       sbb[bi[lane]], colors[lane],
                                       caa[ai[lane]], cbb[bi[lane]], mixing,
-                                      mixed_g);
+                                      mixed_g, sim);
                         if (with_timers)
                             stats.combo_weighting_s +=
                                 std::chrono::duration<double>(Clock::now() -
@@ -3969,10 +4021,10 @@ py::tuple optimize_scalar_combo(
                         for (int start = 0; start < 4; ++start) {
                             const int lane = pair * 4 + start;
                             const float ts =
-                                float(tanimoto(field_shape[lane], saa[ai[lane]],
+                                float(similarity_ratio_f64(sim, field_shape[lane], saa[ai[lane]],
                                                sbb[bi[lane]]));
                             const float tc =
-                                float(tanimoto(final_search_color[lane].value,
+                                float(similarity_ratio_f64(sim, final_search_color[lane].value,
                                                caa[ai[lane]], cbb[bi[lane]]));
                             const float objective =
                                 (1.0f - mixing) * ts + mixing * tc;
@@ -4011,9 +4063,12 @@ py::tuple optimize_scalar_combo(
                         const auto final_tick =
                             with_timers ? Clock::now() : Clock::time_point{};
                         const auto& pose = final_poses[winner];
+                        const float pen_s =
+                            penalty_share(ai[winner], shape_b[winner],
+                                          pose.matrix, pose.translation);
                         const float sab = pair_overlap_at_pose(
                             shape_a[winner], shape_b[winner], pose.matrix,
-                            pose.translation, nullptr);
+                            pose.translation, nullptr) - pen_s;
                         const double cab =
                             score_exact_final_color(
                                 shared_pose_queries
@@ -4040,7 +4095,7 @@ py::tuple optimize_scalar_combo(
                         // winner % 4 is the winning lane's start index.
                         write_winner_shared(worker, row[winner], ai[winner],
                                             bi[winner], pose, winner % 4, sab,
-                                            cab);
+                                            cab, pen_s);
                     }
                     return;
                 }
@@ -4052,6 +4107,7 @@ py::tuple optimize_scalar_combo(
                 float best_t[2][3]{};
                 PreparedReducedPose best_pose[2]{};
                 float best_shape_cross[2]{};
+                float best_pen_cross[2]{};
                 double best_color_cross[2]{};
                 int best_start[2]{};
                 for (int pair = 0; pair < block.n_pairs; ++pair) {
@@ -4175,7 +4231,7 @@ py::tuple optimize_scalar_combo(
                         shared_pose_mode ? final_pose.matrix : m;
                     const float* final_translation =
                         shared_pose_mode ? final_pose.translation : treport;
-                    const float shape_cross =
+                    const float shape_cross_raw =
 #if R3_FINAL_RESCORE_MODE != 0
                         shared_pose_mode
                             ? final_cross[lane].shape
@@ -4184,6 +4240,11 @@ py::tuple optimize_scalar_combo(
                             pair_overlap_at_pose(shape_a[lane], shape_b[lane],
                                                  final_matrix,
                                                  final_translation, nullptr);
+                    // The penalized overlap is what selection and the row see.
+                    const float pen_cross =
+                        penalty_share(ai[lane], shape_b[lane], final_matrix,
+                                      final_translation);
+                    const float shape_cross = shape_cross_raw - pen_cross;
                     if (with_census) ++stats.analytic_final_shape_evaluations;
                     double color_cross = 0.0;
                     if (shared_pose_mode) {
@@ -4219,9 +4280,9 @@ py::tuple optimize_scalar_combo(
                                 .count();
                     if (with_census) ++stats.color_per_start_final_evaluations;
                     const float ts = float(
-                        tanimoto(shape_cross, saa[ai[lane]], sbb[bi[lane]]));
+                        similarity_ratio_f64(sim, shape_cross, saa[ai[lane]], sbb[bi[lane]]));
                     const float tc = float(
-                        tanimoto(color_cross, caa[ai[lane]], cbb[bi[lane]]));
+                        similarity_ratio_f64(sim, color_cross, caa[ai[lane]], cbb[bi[lane]]));
                     const float mixed = (1.0f - mixing) * ts + mixing * tc;
                     if (converged_start_is_better(mixed, best_mixed[pair])) {
                         best_mixed[pair] = mixed;
@@ -4229,6 +4290,7 @@ py::tuple optimize_scalar_combo(
                         if (shared_pose_mode) {
                             best_pose[pair] = final_pose;
                             best_shape_cross[pair] = shape_cross;
+                            best_pen_cross[pair] = pen_cross;
                             best_color_cross[pair] = color_cross;
                         } else {
                             for (int k = 0; k < 4; ++k)
@@ -4244,7 +4306,8 @@ py::tuple optimize_scalar_combo(
                         write_winner_shared(
                             worker, row[lane], ai[lane], bi[lane],
                             best_pose[pair], best_start[pair],
-                            best_shape_cross[pair], best_color_cross[pair]);
+                            best_shape_cross[pair], best_color_cross[pair],
+                            best_pen_cross[pair]);
                     else
                         write_winner(worker, row[lane], ai[lane], bi[lane],
                                      shape_a[lane], shape_b[lane], best_q[pair],
@@ -4334,6 +4397,7 @@ py::tuple optimize_scalar_combo(
                 float best_t[COLOR_CONFORMER_LANES][3]{};
                 PreparedReducedPose best_pose[COLOR_CONFORMER_LANES]{};
                 float best_shape_cross[COLOR_CONFORMER_LANES]{};
+                float best_pen_cross[COLOR_CONFORMER_LANES]{};
                 double best_color_cross[COLOR_CONFORMER_LANES]{};
                 int best_start[COLOR_CONFORMER_LANES]{};
                 auto& exact_scratch = worker_scratch.exact_final;
@@ -4572,7 +4636,7 @@ py::tuple optimize_scalar_combo(
                             mixed_descent(gs[lane], sab[lane], saa[ai[lane]],
                                           sbb[bi[lane]], colors[lane],
                                           caa[ai[lane]], cbb[bi[lane]], mixing,
-                                          mixed_g);
+                                          mixed_g, sim);
                             if (with_timers)
                                 stats.combo_weighting_s +=
                                     std::chrono::duration<double>(Clock::now() -
@@ -4621,9 +4685,14 @@ py::tuple optimize_scalar_combo(
                             shared_pose_mode ? final_pose.matrix : m;
                         const float* final_translation =
                             shared_pose_mode ? final_pose.translation : treport;
-                        const float shape_cross = pair_overlap_at_pose(
-                            shape_a[lane], shape_b[lane], final_matrix,
-                            final_translation, nullptr);
+                        const float pen_cross =
+                            penalty_share(ai[lane], shape_b[lane], final_matrix,
+                                          final_translation);
+                        const float shape_cross =
+                            pair_overlap_at_pose(shape_a[lane], shape_b[lane],
+                                                 final_matrix,
+                                                 final_translation, nullptr) -
+                            pen_cross;
                         double color_cross = 0.0;
                         if (shared_pose_mode) {
                             color_cross =
@@ -4659,9 +4728,9 @@ py::tuple optimize_scalar_combo(
                                     .count();
                         if (with_census)
                             ++stats.color_per_start_final_evaluations;
-                        const float ts = float(tanimoto(
+                        const float ts = float(similarity_ratio_f64(sim, 
                             shape_cross, saa[ai[lane]], sbb[bi[lane]]));
-                        const float tc = float(tanimoto(
+                        const float tc = float(similarity_ratio_f64(sim, 
                             color_cross, caa[ai[lane]], cbb[bi[lane]]));
                         const float mixed = (1.0f - mixing) * ts + mixing * tc;
                         if (converged_start_is_better(mixed,
@@ -4671,6 +4740,7 @@ py::tuple optimize_scalar_combo(
                             if (shared_pose_mode) {
                                 best_pose[lane] = final_pose;
                                 best_shape_cross[lane] = shape_cross;
+                                best_pen_cross[lane] = pen_cross;
                                 best_color_cross[lane] = color_cross;
                             } else {
                                 for (int k = 0; k < 4; ++k)
@@ -4686,7 +4756,8 @@ py::tuple optimize_scalar_combo(
                         write_winner_shared(
                             worker, row[lane], ai[lane], bi[lane],
                             best_pose[lane], best_start[lane],
-                            best_shape_cross[lane], best_color_cross[lane]);
+                            best_shape_cross[lane], best_color_cross[lane],
+                            best_pen_cross[lane]);
                     else
                         write_winner(worker, row[lane], ai[lane], bi[lane],
                                      shape_a[lane], shape_b[lane], best_q[lane],
@@ -4752,6 +4823,7 @@ py::tuple optimize_scalar_combo(
                 float best_q[4] = {1, 0, 0, 0}, best_t[3] = {0, 0, 0};
                 PreparedReducedPose best_prepared_pose;
                 float best_shape_cross = 0.0f;
+                float best_pen_cross = 0.0f;
                 double best_color_cross = 0.0;
                 int best_start = 0;
                 ExactFinalScratch& exact_scratch =
@@ -4893,7 +4965,7 @@ py::tuple optimize_scalar_combo(
                         tick = with_timers ? Clock::now() : Clock::time_point{};
                         float mixed_g[7]{};
                         mixed_descent(gs, sab, saa[ai], sbb[bi], color, caa[ai],
-                                      cbb[bi], mixing, mixed_g);
+                                      cbb[bi], mixing, mixed_g, sim);
                         if (with_timers)
                             stats.combo_weighting_s +=
                                 std::chrono::duration<double>(Clock::now() -
@@ -4934,8 +5006,10 @@ py::tuple optimize_scalar_combo(
                         shared_pose_mode ? final_pose.matrix : m;
                     const float* final_translation =
                         shared_pose_mode ? final_pose.translation : treport;
+                    const float pen_s =
+                        penalty_share(ai, b, final_matrix, final_translation);
                     const float sab = pair_overlap_at_pose(
-                        a, b, final_matrix, final_translation, nullptr);
+                        a, b, final_matrix, final_translation, nullptr) - pen_s;
                     double cab = 0.0;
                     if (shared_pose_mode) {
                         uint64_t exact_terms = 0;
@@ -4965,8 +5039,8 @@ py::tuple optimize_scalar_combo(
                             std::chrono::duration<double>(Clock::now() - tick)
                                 .count();
                     if (with_census) ++stats.color_per_start_final_evaluations;
-                    const float ts = float(tanimoto(sab, saa[ai], sbb[bi]));
-                    const float tc = float(tanimoto(cab, caa[ai], cbb[bi]));
+                    const float ts = float(similarity_ratio_f64(sim, sab, saa[ai], sbb[bi]));
+                    const float tc = float(similarity_ratio_f64(sim, cab, caa[ai], cbb[bi]));
                     const float mixed = (1.0f - mixing) * ts + mixing * tc;
                     if (converged_start_is_better(mixed, best_mixed)) {
                         best_mixed = mixed;
@@ -4974,6 +5048,7 @@ py::tuple optimize_scalar_combo(
                         if (shared_pose_mode) {
                             best_prepared_pose = final_pose;
                             best_shape_cross = sab;
+                            best_pen_cross = pen_s;
                             best_color_cross = cab;
                         } else {
                             for (int k = 0; k < 4; ++k)
@@ -4986,7 +5061,7 @@ py::tuple optimize_scalar_combo(
                 if (shared_pose_mode)
                     write_winner_shared(worker, row, ai, bi, best_prepared_pose,
                                         best_start, best_shape_cross,
-                                        best_color_cross);
+                                        best_color_cross, best_pen_cross);
                 else
                     write_winner(worker, row, ai, bi, a, b, best_q, best_t,
                                  best_start);
@@ -5522,10 +5597,19 @@ void bind_scalar_color(py::module_& module) {
             Conformer b{xyz.data(), n};
             const auto color = build_color_view_from_counts(
                 library.data(), counts.data(), query->n_features, stride);
-            const float sab = pair_overlap_at_pose(
+            const PenaltyTerm* replay_penalty =
                 query->shape_evaluators->evaluators[size_t(query_row)]
-                    ->query_reduced(),
-                b, pose.matrix, pose.translation, nullptr);
+                    ->penalty();
+            const float sab =
+                pair_overlap_at_pose(
+                    query->shape_evaluators->evaluators[size_t(query_row)]
+                        ->query_reduced(),
+                    b, pose.matrix, pose.translation, nullptr) -
+                (replay_penalty
+                     ? replay_penalty->mu *
+                           penalty_overlap_sum(*replay_penalty, b, pose.matrix,
+                                               pose.translation)
+                     : 0.0f);
             const double cab =
                 score_exact_final_color(
                     query->reduced_query_colors[size_t(query_row)], color,
@@ -5627,10 +5711,14 @@ void bind_scalar_color(py::module_& module) {
                 search_values_only ? ColorSearchOutput::ValueOnly
                                    : ColorSearchOutput::ValueAndGradient);
             py::array_t<float> objectives(4);
+            // This diagnostic reports Tanimoto objectives and is not a
+            // similarity-aware entry point; naming the default here keeps it
+            // reporting exactly what it always did.
+            const Similarity sim;
             for (int start = 0; start < 4; ++start) {
-                const float ts = float(tanimoto(
+                const float ts = float(similarity_ratio_f64(sim, 
                     shape_values[start], self.data()[0], self.data()[1]));
-                const float tc = float(tanimoto(
+                const float tc = float(similarity_ratio_f64(sim, 
                     color_values[start].value, self.data()[2], self.data()[3]));
                 objectives.mutable_data()[start] =
                     (1.0f - mixing) * ts + mixing * tc;
@@ -6238,7 +6326,29 @@ void bind_scalar_color(py::module_& module) {
            py::array_t<float, py::array::c_style> r,
            py::array_t<float, py::array::c_style> p,
            py::array_t<float, py::array::c_style> q,
-           py::array_t<float, py::array::c_style> t, float mixing) {
+           py::array_t<float, py::array::c_style> t, float mixing,
+           // The descent direction depends on the similarity, through each
+           // channel's dT/dC. Without this the finite-difference check could
+           // only ever confirm the Tanimoto direction.
+           const py::kwargs& kw) {
+            Similarity dir_sim;
+            for (auto item : kw) {
+                const auto key = item.first.cast<std::string>();
+                if (key != "similarity_coefficients")
+                    throw std::invalid_argument(
+                        "scalar_combo_direction does not know the knob '" +
+                        key + "'. Refused rather than ignored.");
+            }
+            if (kw.contains("similarity_coefficients") &&
+                !kw["similarity_coefficients"].is_none()) {
+                const auto w =
+                    kw["similarity_coefficients"].cast<std::array<double, 3>>();
+                dir_sim.wa = float(w[0]);
+                dir_sim.wb = float(w[1]);
+                dir_sim.wc = float(w[2]);
+                dir_sim.tanimoto =
+                    (w[0] == 1.0 && w[1] == 1.0 && w[2] == -1.0);
+            }
             if (qc.ndim() != 2 || qt.ndim() != 1 || qt.shape(0) != qc.shape(0))
                 throw std::invalid_argument(
                     "query types must match query coordinate width");
@@ -6276,7 +6386,8 @@ void bind_scalar_color(py::module_& module) {
             const ColorEvaluation color = color_value_gradient(
                 ac, bc, mat, qs, ls, q.data(), t.data(), nullptr);
             float g[7];
-            mixed_descent(gs, sab, saa, sbb, color, caa, cbb, mixing, g);
+            mixed_descent(gs, sab, saa, sbb, color, caa, cbb, mixing, g,
+                          dir_sim);
             py::array_t<float> out(7);
             for (int k = 0; k < 7; ++k)
                 out.mutable_data()[k] = g[k];
@@ -6322,8 +6433,6 @@ void bind_scalar_color(py::module_& module) {
                py::arg("with_census"), py::arg("with_timers"),
                py::arg("color_grain") = 0,
                py::arg("color_field_backends") = py::none(),
-               py::arg("color_field_spacing") = 0.5,
-               py::arg("color_field_padding") = 4.0,
                py::arg("prepared_color_fields") = py::none(),
                py::arg("shape_backend") = 0, py::arg("shape_grain") = 0,
                py::arg("shape_width") = 1,
@@ -6427,7 +6536,31 @@ void bind_scalar_color(py::module_& module) {
            py::array_t<float, py::array::c_style> shape, float mixing,
            bool with_census, bool with_timers, bool recompute_self,
            int color_grain, py::object prepared_query_self,
-           py::object prepared_library_self) {
+           py::object prepared_library_self,
+           // Optional knobs by name, as elsewhere. The color rescore reports
+           // a ratio too, so it has to know which similarity that ratio is;
+           // otherwise a Tversky run would report Tversky shape in column 1
+           // and a Tanimoto color in column 2.
+           const py::kwargs& kw) {
+            Similarity rescore_sim;
+            for (auto item : kw) {
+                const auto key = item.first.cast<std::string>();
+                if (key != "similarity_coefficients")
+                    throw std::invalid_argument(
+                        "rescore_scalar_color does not know the knob '" + key +
+                        "'. Refused rather than ignored.");
+            }
+            if (kw.contains("similarity_coefficients") &&
+                !kw["similarity_coefficients"].is_none()) {
+                const auto w =
+                    kw["similarity_coefficients"].cast<std::array<double, 3>>();
+                rescore_sim.wa = float(w[0]);
+                rescore_sim.wb = float(w[1]);
+                rescore_sim.wc = float(w[2]);
+                rescore_sim.tanimoto =
+                    (w[0] == 1.0 && w[1] == 1.0 && w[2] == -1.0);
+            }
+
             if (qc.ndim() != 3 || qt.ndim() != 2 ||
                 qt.shape(0) != qc.shape(0) || qt.shape(1) != qc.shape(1))
                 throw std::invalid_argument(
@@ -6478,6 +6611,15 @@ void bind_scalar_color(py::module_& module) {
             const bool reuse_query_self = copy_self(prepared_query_self, qself);
             const bool reuse_library_self =
                 copy_self(prepared_library_self, lself);
+            // Rows are indexed at a fixed stride below, so a block of any other
+            // width (an old fixture, say) would be read and written out of
+            // bounds and score garbage without an error.
+            if (shape.ndim() != 2 ||
+                shape.shape(1) != py::ssize_t(N_SCORE_COLUMNS) ||
+                shape.shape(0) != py::ssize_t(pq.size()))
+                throw std::invalid_argument(
+                    "shape rows must be [n_pairs, " +
+                    std::to_string(N_SCORE_COLUMNS) + "] score rows");
             py::array_t<float> out({shape.shape(0), shape.shape(1)});
             std::memcpy(out.mutable_data(), shape.data(),
                         size_t(shape.size()) * sizeof(float));
@@ -6553,11 +6695,11 @@ void bind_scalar_color(py::module_& module) {
                             conformer_batches
                                 .output_order[first_row + size_t(lane)];
                         rows[lane] = row;
-                        const float* pose = src + row * 20;
+                        const float* pose = src + row * R3_N_SCORE_COLUMNS;
                         for (int k = 0; k < 4; ++k)
-                            quaternions[lane][k] = pose[9 + k];
+                            quaternions[lane][k] = pose[R3_COL_POSE_QUAT + k];
                         for (int k = 0; k < 3; ++k)
-                            translations[lane][k] = pose[13 + k];
+                            translations[lane][k] = pose[R3_COL_POSE_TRANSLATION + k];
                     }
                     ColorEvaluation colors[COLOR_CONFORMER_LANES];
                     uint64_t batch_terms[COLOR_CONFORMER_LANES]{};
@@ -6570,8 +6712,8 @@ void bind_scalar_color(py::module_& module) {
                     for (int lane = 0; lane < n_conformers; ++lane) {
                         const size_t row = rows[lane];
                         // Rows come from the batch's output_order.
-                        const float* in = src + row * 20;
-                        float* o = dst + row * 20;
+                        const float* in = src + row * R3_N_SCORE_COLUMNS;
+                        float* o = dst + row * R3_N_SCORE_COLUMNS;
                         const double aa =
                             recompute_self ? overlap(qv[size_t(qi[row])],
                                                      qv[size_t(qi[row])], mat,
@@ -6583,11 +6725,8 @@ void bind_scalar_color(py::module_& module) {
                                                      ls, ls, nullptr, nullptr)
                                            : lself[size_t(li[row])];
                         cross_terms += batch_terms[lane];
-                        const double denominator = aa + bb - colors[lane].value;
-                        const float tc =
-                            denominator > 0.0
-                                ? float(colors[lane].value / denominator)
-                                : 0.0f;
+                        const float tc = float(similarity_ratio_f64(
+                            rescore_sim, colors[lane].value, aa, bb));
                         o[2] = tc;
                         o[4] = float(colors[lane].value);
                         o[7] = float(aa);
@@ -6601,19 +6740,19 @@ void bind_scalar_color(py::module_& module) {
 #endif
             } else {
                 for (size_t row = 0; row < n_pairs; ++row) {
-                    const float* in = src + row * 20;
-                    float* o = dst + row * 20;
+                    const float* in = src + row * R3_N_SCORE_COLUMNS;
+                    float* o = dst + row * R3_N_SCORE_COLUMNS;
                     double ab;
                     if (rescore_grain == 0) {
                         const auto posed = pose_color(lv[size_t(li[row])], ls,
-                                                      in + 9, in + 13);
+                                                      in + R3_COL_POSE_QUAT, in + R3_COL_POSE_TRANSLATION);
                         ab = overlap(qv[size_t(qi[row])], lv[size_t(li[row])],
                                      mat, qs, ls, posed.data(),
                                      with_census ? &cross_terms : nullptr);
                     } else {
                         ab = feature_color_evaluation(
                                  qv[size_t(qi[row])], lv[size_t(li[row])], mat,
-                                 qs, ls, in + 9, in + 13, rescore_grain,
+                                 qs, ls, in + R3_COL_POSE_QUAT, in + R3_COL_POSE_TRANSLATION, rescore_grain,
                                  with_census ? &cross_terms : nullptr, false)
                                  .value;
                     }
@@ -6628,9 +6767,11 @@ void bind_scalar_color(py::module_& module) {
                                       mat, ls, ls, nullptr, nullptr)
                             : lself[size_t(li[row])];
                     // Write only the color columns (2, 4, 7, 8) and remix
-                    // column 0 from the unchanged shape Tanimoto in column 1.
-                    const double den = aa + bb - ab;
-                    const float tc = den > 0.0 ? float(ab / den) : 0.0f;
+                    // column 0 from the unchanged shape ratio in column 1,
+                    // which the shape pass already wrote under this same
+                    // similarity.
+                    const float tc = float(similarity_ratio_f64(rescore_sim, ab,
+                                                            aa, bb));
                     o[2] = tc;
                     o[4] = float(ab);
                     o[7] = float(aa);

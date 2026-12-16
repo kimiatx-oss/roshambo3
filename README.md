@@ -6,7 +6,10 @@ implementations for x86 and ARM, including native Apple Silicon. An experimental
 The package prepares size-bucketed, quantized
 corpora, optimizes rigid poses, and returns ranked hits. It supports shape-only,
 shape optimization with color rescore, and combination optimization when the
-corpus and query carry compatible color features.
+corpus and query carry compatible color features. Scores default to the
+Tanimoto; a Tversky similarity with a query weight and a repulsive penalty field
+(for example a receptor wall) are selectable and compose, see
+[USER_GUIDE.md](USER_GUIDE.md#choosing-a-similarity).
 
 Version 1.0.0. See `RELEASE_STATUS.md` for what has and has not been validated.
 

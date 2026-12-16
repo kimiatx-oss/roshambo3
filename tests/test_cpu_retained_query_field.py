@@ -26,7 +26,7 @@ def test_rescore_preserves_shape_winning_pose_and_shape_values(tmp_path):
     coords, counts, vaa = raw.result.coords, raw.result.counts, raw.result.vaa
     shape = shape_then_rescore(cpu, query, coords, counts, vaa)
     rescore = shape_then_rescore(cpu, query, coords, counts, vaa, rescore=True)
-    np.testing.assert_array_equal(shape[:,9:20], rescore[:,9:20])
+    np.testing.assert_array_equal(shape[:,9:], rescore[:,9:])
     np.testing.assert_array_equal(shape[:,1], rescore[:,1])
     assert np.isfinite(rescore).all()
     diagnostic, phases = shape_then_rescore(cpu, query, coords, counts, vaa,

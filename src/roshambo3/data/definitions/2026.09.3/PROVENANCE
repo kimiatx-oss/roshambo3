@@ -1,0 +1,12 @@
+RDKit 2026.09.3, BSD-3-Clause (https://github.com/rdkit/rdkit)
+source  RDConfig.RDDataDir/BaseFeatures.fdef of RDKit 2026.09.3
+bytes   6794
+sha256  085f2194651ea7ef9e3740363540173bef1f83b69245db70853bab2e031d9806
+releases 2026.09.3
+checked  the PyPI wheel of 2026.09.3. Differs from the previous text in two AtomType
+         NAcceptor patterns (';' rewritten to '&'), which changes which atoms perceive as
+         acceptors: nitrile N and tertiary N-aryl N become acceptors (doc/FORMAT.md section
+         10.3)
+The text is shipped verbatim. Its hash is the corpus-format definition hash
+(doc/FORMAT.md section 10.3); allowlist.tsv lists it. Regenerate with
+scripts/definition_allowlist.py --write.

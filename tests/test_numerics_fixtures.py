@@ -189,7 +189,7 @@ def test_changed_centroid_semantics_cannot_hide_behind_coordinate_hashes(monkeyp
         uniform_feature_weights("DefineFeature Changed [C][O]\n Family Aromatic\n Weights 1,2\nEndFeature")
     entry=json.loads((DATA/"manifest.json").read_text())["molecules"][0]
     mol=next(iter(Chem.SDMolSupplier(str(DATA/entry["file"]),removeHs=False)))
-    original=ChemicalFeatures.BuildFeatureFactory
+    original=ChemicalFeatures.BuildFeatureFactoryFromString
     class ChangedFeature:
         def __init__(self,feature): self.feature=feature
         def __getattr__(self,name): return getattr(self.feature,name)
@@ -200,6 +200,6 @@ def test_changed_centroid_semantics_cannot_hide_behind_coordinate_hashes(monkeyp
         def __init__(self,factory): self.factory=factory
         def GetFeaturesForMol(self,molecule):
             return [ChangedFeature(f) for f in self.factory.GetFeaturesForMol(molecule)]
-    monkeypatch.setattr(ChemicalFeatures,"BuildFeatureFactory",lambda path:ChangedFactory(original(path)))
+    monkeypatch.setattr(ChemicalFeatures,"BuildFeatureFactoryFromString",lambda text:ChangedFactory(original(text)))
     with pytest.raises(ValueError,match="beyond fp64 rounding"):
         from_molecule(mol,entry["name"])

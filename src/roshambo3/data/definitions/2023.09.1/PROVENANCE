@@ -1,0 +1,10 @@
+RDKit 2023.09.1, BSD-3-Clause (https://github.com/rdkit/rdkit)
+source  RDConfig.RDDataDir/BaseFeatures.fdef of RDKit 2023.09.1
+bytes   6803
+sha256  87ab54bd717af50a78a710d23e7737a2cafc96e5293bf6257ecdda86b6da3f65
+releases 2023.03.1-2026.03.3
+checked  every release of the range ships this exact text: PyPI wheels 2023.09.1 through
+         2026.03.3, and the GitHub release tags 2023.03.1 - 2023.03.3 (2022.09.5 as well)
+The text is shipped verbatim. Its hash is the corpus-format definition hash
+(doc/FORMAT.md section 10.3); allowlist.tsv lists it. Regenerate with
+scripts/definition_allowlist.py --write.

@@ -7,6 +7,7 @@ import pytest
 from roshambo3.engine import R3gSource, PinnedPool, make_source
 from roshambo3.engine.buffers import pack_into
 from roshambo3.format.r3g import reader, reference as R, native as N
+from roshambo3.format.r3g.descriptor import generator_from_descriptor
 from roshambo3.format.r3g.writer import Molecule, write_corpus
 from roshambo3.numerics import WIRE_QUANT_STEP
 from roshambo3.pharmacophore import RDKitPharmacophoreGenerator
@@ -102,12 +103,14 @@ def test_conformance_all_widths_and_sparse_global_ids(variant, sparse, tmp_path)
     corpus = opened(DATA / variant, tmp_path / "scan")
     selected = ([len(corpus.group_table) - 1, 0, 2] if sparse
                 else list(reversed(range(len(corpus.group_table)))))
-    gen = RDKitPharmacophoreGenerator()
     if corpus.has_color:
-        # The conformance fixture intentionally uses identity matrices, so
-        # supply the actual generator with those exact recorded semantics.
-        gen.interaction_matrix_r = np.asarray(corpus.color["r"]["values"], np.float32)
-        gen.interaction_matrix_p = np.asarray(corpus.color["p"]["values"], np.float32)
+        # The conformance fixture intentionally uses identity matrices and the
+        # 2026.03.4 - 2026.09.2 definition text. Build the generator from the
+        # corpus's own descriptor (its text and matrices), not from the installed
+        # RDKit's default, which another release may define differently.
+        gen = generator_from_descriptor(corpus.color)
+    else:
+        gen = RDKitPharmacophoreGenerator()
     source = source_with_pool(corpus, groups=selected, color=variant == "color",
                               color_generator=gen, conformers_per_launch=7)
     for job in source.jobs:

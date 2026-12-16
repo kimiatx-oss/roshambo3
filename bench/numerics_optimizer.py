@@ -12,6 +12,7 @@ import platform
 from pathlib import Path
 
 from roshambo3.numerics import WIRE_QUANT_STEP
+from roshambo3.scores import N_SCORE_COLUMNS
 
 import numpy as np
 
@@ -53,7 +54,7 @@ def geometry(arrays, index):
 def rescore(arrays, rows):
     """Independent float64 value at each implementation's own physical pose."""
     values, poses = [], []
-    if rows.shape != (len(arrays['pair_query_row']), 20) or not np.isfinite(rows).all():
+    if rows.shape != (len(arrays['pair_query_row']), N_SCORE_COLUMNS) or not np.isfinite(rows).all():
         raise ValueError('nonfinite or malformed optimizer rows')
     for i, row in enumerate(rows):
         a, b = geometry(arrays, i)

@@ -112,7 +112,8 @@ def prepare_block_self(cpu, coords, values, binding, prepared_library,
 def score_block(cpu, qc, qt, qn, coords, counts, pq, pl, r, p, context,
                 fields, handle, *, spacing, padding, opt, start_mode,
                 mixing, rescore, final_start_policy="winner",
-                library_self_supplied=None):
+                library_self_supplied=None,
+                similarity="tanimoto", tversky_weight=None):
     """Score one block. ``library_self_supplied``, a caller-owned dict, gets
     how many library rows' shape and color self terms were handed to the
     native scorer rather than left for it to compute. The shape count
@@ -137,6 +138,7 @@ def score_block(cpu, qc, qt, qn, coords, counts, pq, pl, r, p, context,
         # Prepared R3G library handles bind their content fingerprint to these
         # interaction matrices even when this call scores only shape.
         interaction_r=r, interaction_p=p, color=False, mixing=0.,
+        similarity=similarity, tversky_weight=tversky_weight,
         steps=int(opt["steps"]), lr_q=float(opt["lr_q"]), lr_t=float(opt["lr_t"]),
         budget_override=opt.get("budget_override"), start_mode=int(start_mode),
         threads=1, prepared_query_fields=fields,
@@ -168,10 +170,23 @@ def score_block(cpu, qc, qt, qn, coords, counts, pq, pl, r, p, context,
                                      color_rows=supplied_color)
     if rescore:
         shaped = rows
+        # The SECOND caller of rescore_scalar_color. The first, in
+        # backend/cpu.py, was given the coefficients when color modes learned
+        # the similarity; this one was missed, so a Tversky mode 2 screen on
+        # the worker route reported a Tversky shape score in column 1 and a
+        # Tanimoto color score in column 2, and blended the two into column 0.
+        from .. import similarity as _similarity
+        _rescore_kw = ({} if similarity == _similarity.TANIMOTO else
+                       {"similarity_coefficients":
+                        [float(c) for c in _similarity.coefficients(
+                            similarity, tversky_weight)]})
         rows, _ = cpu.extension().rescore_scalar_color(
             qc, qt, qn, coords, counts, pq, pl, r, p, shaped,
             float(mixing), False, False, False, 0,
-            context.color_self, None if handle is None else handle.color_self)
-        if not np.array_equal(rows[:, 9:20], shaped[:, 9:20]):
+            context.color_self, None if handle is None else handle.color_self,
+            **_rescore_kw)
+        # Through the penalty column too: a rescore that dropped it would leave a
+        # row whose overlap is penalized and whose penalty volume reads zero.
+        if not np.array_equal(rows[:, 9:], shaped[:, 9:]):
             raise RuntimeError("color rescore changed shape-selected pose/start")
     return rows

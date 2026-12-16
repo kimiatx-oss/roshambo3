@@ -8,6 +8,7 @@ from roshambo3.backend.spec import ColorPlacement
 from roshambo3.engine import CPUWorkerOptions, Engine, R3gSource, ScreenConfig
 from tests.test_cpu_worker_owned_scan import _query_set
 from tests.codec_fixtures import make_codec_fixture
+from roshambo3.scores import N_SCORE_COLUMNS
 
 
 @pytest.mark.parametrize("rescore", [False, True])
@@ -82,7 +83,7 @@ def test_block_ingestion_rejects_before_any_row_is_offered(bad):
     ext = cpu.extension()
     collector = ext.make_worker_local_topk_direct_row_sink(1, 1, 2, 0, "conformer", 2, False, 1 << 20)
     sink = ext.make_worker_local_topk_block_row_sink(collector, 0, 10, 2)
-    values = np.zeros((2, 20), np.float32)
+    values = np.zeros((2, N_SCORE_COLUMNS), np.float32)
     values[:, 0] = (2, 1)
     qi = np.zeros(2, np.int32)
     li = np.arange(2, dtype=np.int32)
@@ -94,7 +95,7 @@ def test_block_ingestion_rejects_before_any_row_is_offered(bad):
     with pytest.raises((ValueError, IndexError)):
         sink.ingest_scores(values, qi, li)
     collector.mark_scoring_succeeded()
-    assert collector.finalize()[0][0].shape == (0, 20)
+    assert collector.finalize()[0][0].shape == (0, N_SCORE_COLUMNS)
 
 
 @pytest.mark.parametrize("bad", ["negative_query", "long_query", "long_library", "nonfinite"])

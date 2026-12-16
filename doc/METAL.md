@@ -65,7 +65,7 @@ scoring. Context timing records identify the effective policy. This does not
 promise bitwise optimizer trajectories across Metal, CPU, CUDA, OS releases,
 or GPU families.
 
-Results retain all 20 columns, with physical translations and a folded start
+Results retain all 21 columns, with physical translations and a folded start
 rotation (identity in the final start-quaternion columns). Rank by descending
 score and ascending 64-bit GID without soft ties. Device selection uses stable
 parallel merge sorting of row indices rather than CUDA's radix implementation;

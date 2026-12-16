@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from roshambo3.backend.cpu import CPUComboExecutor, extension
+from roshambo3.scores import N_SCORE_COLUMNS
 
 
 @pytest.mark.parametrize("workers", [1, 2])
@@ -51,7 +52,7 @@ def test_direct_id_topk_sink_has_no_scan_sized_id_map():
     result = sink.finalize()
     assert len(result) == 2
     for scores, gids, mids in result:
-        assert scores.shape == (0, 20)
+        assert scores.shape == (0, N_SCORE_COLUMNS)
         assert gids.shape == (0,)
         assert mids.shape == (0,)
         assert scores.dtype == np.float32

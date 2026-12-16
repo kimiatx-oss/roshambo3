@@ -70,6 +70,7 @@
   "test_cpu_numbers_are_graded.py": [],
   "test_cpu_optimizer_exp_modes.py": [],
   "test_cpu_optimizer_exp_unclamped.py": [],
+  "test_cpu_penalty_field.py": [],
   "test_cpu_platform.py": [],
   "test_cpu_port_benchmark.py": [],
   "test_cpu_public_combo_exact_defaults.py": [],
@@ -190,6 +191,15 @@
   "test_metal_cli.py": [],
   "test_metal_kernel_source.py": [],
   "test_metal_quality_diagnosis.py": [],
+  "test_penalty_alignment.py": [
+    "test_cuda_self_alignment_without_a_penalty_is_the_identity",
+    "test_cuda_a_receptor_atom_on_a_terminal_atom_is_a_real_clash",
+    "test_cuda_the_search_avoids_the_penalty_monotonically_in_mu",
+    "test_cuda_the_engine_finds_what_the_objectives_own_optimizer_finds",
+    "test_cuda_a_wall_far_from_the_ligand_changes_nothing",
+    "test_cuda_walls_on_opposite_ends_push_the_ligand_opposite_ways"
+  ],
+  "test_penalty_metal.py": [],
   "test_metrics.py": [],
   "test_molecule_level.py": [],
   "test_numerics.py": [],
@@ -257,6 +267,20 @@
   "test_optimizer.py": [],
   "test_optimizer_qualification_lane.py": [],
   "test_pack_into.py": [],
+  "test_penalty_column.py": [
+    "TestCudaColumn"
+  ],
+  "test_penalty_cuda.py": [
+    "*"
+  ],
+  "test_penalty_engine.py": [],
+  "test_penalty_query_frames.py": [],
+  "test_penalty_provenance.py": [],
+  "test_penalty_reference.py": [],
+  "test_penalty_similarity.py": [
+    "TestOnCuda"
+  ],
+  "test_penalty_refusals.py": [],
   "test_pharmacophore.py": [],
   "test_planar_tile_cuda.py": [
     "*"
@@ -296,6 +320,7 @@
   "test_rsb3_source_group_subset.py": [],
   "test_run_kinds.py": [],
   "test_run_record_no_gpu.py": [],
+  "test_score_layout.py": [],
   "test_screen_mode_contracts.py": [],
   "test_screening_regression.py": [],
   "test_sdf_merge_conformers.py": [],
@@ -311,6 +336,19 @@
   "test_shape_field_evaluator.py": [],
   "test_shared_cache.py": [],
   "test_sidecar_receipts.py": [],
+  "test_similarity.py": [],
+  "test_similarity_cuda.py": [
+    "*"
+  ],
+  "test_similarity_fragment.py": [],
+  "test_similarity_metal.py": [
+    "test_shape_only_tversky_leaves_the_search_alone",
+    "test_color_and_combination_report_the_similarity",
+    "test_naming_the_tanimoto_is_the_same_as_not_naming_it",
+    "test_a_bad_similarity_is_refused_not_scored",
+    "test_mode_3_places_a_fragment_where_shape_cannot"
+  ],
+  "test_similarity_screen.py": [],
   "test_source_stamp.py": [],
   "test_source_stamp_without_git.py": [],
   "test_sqlite_source.py": [],

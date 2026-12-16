@@ -9,7 +9,9 @@ roshambo3 web --config web/example.toml
 
 The application offers query upload or SMILES conformer generation, screening,
 ranked results, pose overlays, CSV, aligned SDF, and manifest exports. Compatible
-color corpora enable color rescore and combo modes. Overlays and aligned SDF
+color corpora enable color rescore and combo modes. It always scores with the
+Tanimoto and no penalty field: the Tversky similarity and the penalty are not
+exposed here (see `USER_GUIDE.md`). Overlays and aligned SDF
 exports read each hit's graph from the corpus itself: a format-3 corpus stores
 every molecule's SMILES with atom *i* at coordinate slot *i* (`doc/FORMAT.md`),
 so no separate structure index is needed.

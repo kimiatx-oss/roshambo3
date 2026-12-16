@@ -35,7 +35,7 @@ static const int MOLTOPK_WARPS = 8;
 struct MoleculeTopKState {
     DeviceTopKState * inner = nullptr;
     int n_query = 0;
-    int dv = 20;
+    int dv = R3_N_SCORE_COLUMNS;
     int rank_col = 0;
     int device_id = 0;
     long max_nb = 0;

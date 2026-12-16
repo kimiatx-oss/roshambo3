@@ -4,6 +4,7 @@ from pathlib import Path
 
 import numpy as np
 from roshambo3.numerics import WIRE_QUANT_STEP
+from roshambo3.scores import N_SCORE_COLUMNS
 import pytest
 
 from bench.numerics_optimizer import (METRICS, exceeding, geometry, load_inputs,
@@ -19,7 +20,7 @@ def arrays():
 
 
 def rows():
-    out = np.zeros((4, 20), np.float32)
+    out = np.zeros((4, N_SCORE_COLUMNS), np.float32)
     out[:, 9] = 1
     out[:, 16] = 1
     return out
