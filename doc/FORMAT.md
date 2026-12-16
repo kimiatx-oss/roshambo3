@@ -934,10 +934,31 @@ definition_hash = sha256(utf8(definition))             # rdkit_fdef: the normali
 definition_hash = sha256(canonical_json(definition))   # smarts_list: the object
 ```
 
-RDKit's `BaseFeatures.fdef` of release 2026.09.1 (6,794 bytes, no CR) hashes
-to `766f9790513f8f94c67ec6d1c8b6d5bede59b81f6da8c2081f57e49fb28d9784`, the
-SHA-256 of the raw file. The allow-list of shipped definitions (the trust
-gate) and the trust flag name this hash.
+RDKit's own `BaseFeatures.fdef` is not one text. Every release from 2023.03.1
+to 2026.09.3 ships one of three (no CR in any; each hash is the SHA-256 of the
+raw file):
+
+| `definition_hash` | releases | bytes |
+|---|---|---|
+| `87ab54bd717af50a78a710d23e7737a2cafc96e5293bf6257ecdda86b6da3f65` | 2023.03.1 - 2026.03.3 | 6,803 |
+| `766f9790513f8f94c67ec6d1c8b6d5bede59b81f6da8c2081f57e49fb28d9784` | 2026.03.4 - 2026.09.2 | 6,794 |
+| `085f2194651ea7ef9e3740363540173bef1f83b69245db70853bab2e031d9806` | 2026.09.3 | 6,794 |
+
+The first two differ only by two header comment lines. The third rewrites the
+`;` of two `AtomType NAcceptor` patterns as `&`. That is not cosmetic: the first
+positive definition of a `{Name}` macro is spliced into the expansion as text
+(section 15, rule 4), where `;` binds more loosely than the `,` that joins the
+later definitions, so under the first two texts the nitrile and tertiary N-aryl
+alternatives could match only an atom that was also aromatic `n`. Under the
+third, nitrile N and tertiary N-aryl N are `Acceptor` features. A corpus and a
+query therefore agree only when they carry the same text (`compare`, section
+10.2, refuses a difference; a difference in `rdkit_version` alone only warns).
+
+The allow-list of shipped definitions (the trust gate) lists all three, with
+each text, so a query for a corpus built under any of them is featurized with
+that corpus's own text whatever RDKit is installed. The trust flag names the
+hash. The list is append-only; the test suite fails when the installed RDKit
+ships a text that is not on it.
 
 ### 10.4 The group table
 
@@ -2053,8 +2074,8 @@ numbering is stable (code and tests cite items as "Appendix B.n").
     every kernel consumes) and their JSON values must be float32-exact.
 13. **Definition normalization is CRLF/CR to LF only.** No trailing-space
     stripping: BaseFeatures has five trailing-space lines, and keeping them
-    makes `definition_hash` equal the raw file's SHA-256
-    (`766f9790...d9784`).
+    makes `definition_hash` equal the raw file's SHA-256 (section 10.3 lists the
+    three released texts).
 14. **`color_self` is optional, and allowed only with canonical matrices**
     (section 18.2). Presence is read from the section table; the canonical
     condition is checked against the descriptor. This keeps the builder's

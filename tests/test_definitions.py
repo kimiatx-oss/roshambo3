@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import difflib
 import os
 import subprocess
 import sys
@@ -32,7 +33,8 @@ def xdg(tmp_path, monkeypatch):
 
 
 def base_text() -> str:
-    return defs.shipped_definitions()[-1].text
+    """The text of the conformance corpora (RDKit 2026.03.4 - 2026.09.2), whatever else ships."""
+    return defs.shipped_text(BASE_HASH)
 
 
 def custom_color(extra: str = "DefineFeature Foo [F]\n  Family Halogen\n  Weights 1.0\nEndFeature\n"):
@@ -75,20 +77,71 @@ def _write_trust_fixture(path, text):
 
 # ----------------------------------------------------------------- allow-list
 
+# Every distinct BaseFeatures.fdef text RDKit has released since 2023.03.1, in order.
+RELEASED = [
+    ("87ab54bd717af50a78a710d23e7737a2cafc96e5293bf6257ecdda86b6da3f65", "2023.03.1-2026.03.3"),
+    (BASE_HASH, "2026.03.4-2026.09.2"),
+    ("085f2194651ea7ef9e3740363540173bef1f83b69245db70853bab2e031d9806", "2026.09.3"),
+]
+
+
 def test_shipped_package_data():
     ships = defs.shipped_definitions()
-    assert ships and ships[-1].hash == BASE_HASH and ships[-1].version == "2026.09.1"
-    root = os.path.join(os.path.dirname(defs.__file__), "data", "definitions", "2026.09.1")
-    assert os.path.exists(os.path.join(root, "PROVENANCE"))
-    assert BASE_HASH in open(os.path.join(root, "PROVENANCE")).read()
+    assert [(x.hash, x.releases) for x in ships] == RELEASED       # oldest first, append-only
+    base = defs.shipped_text(BASE_HASH)
+    assert base is not None and defs.shipped_text("0" * 64) is None
+    root = os.path.join(os.path.dirname(defs.__file__), "data", "definitions")
+    for x in ships:
+        d = os.path.join(root, x.version)
+        provenance = open(os.path.join(d, "PROVENANCE")).read()
+        assert x.hash in provenance and f"releases {x.releases}" in provenance
+        assert os.path.exists(os.path.join(root, "LICENSE"))        # BSD-3 notice travels with them
+        # every shipped text is inside the bounds the pre-pass enforces on all definitions
+        summary = reference.check_definition_text(x.text, "rdkit_fdef", None)
+        assert summary["expanded_total"] <= 131072 and summary["expanded_longest"] <= 8192
 
 
-def test_shipped_matches_installed_rdkit():
+def test_shipped_texts_differ_where_expected():
+    """The three texts are the ones documented in FORMAT.md section 10.3."""
+    old, mid, new = (defs.shipped_text(h) for h, _ in RELEASED)
+    diff = lambda a, b: [l for l in difflib.unified_diff(a.splitlines(), b.splitlines(), lineterm="", n=0)
+                         if l[:1] in "+-" and l[:3] not in ("+++", "---")]
+    assert diff(old, mid) == ["-# $Id$", "-#"]                       # comment lines only
+    changed = diff(mid, new)
+    assert len(changed) == 4 and all("NAcceptor" in l for l in changed)   # ';' -> '&' in two patterns
+
+
+def test_the_nearest_shipped_text_names_its_release_range():
+    color = cases.with_definition(defs.shipped_text(RELEASED[0][0]) + "DefineFeature Foo [F]\n  Family Halogen\n"
+                                  "  Weights 1.0\nEndFeature\n", types=cases.conformance_color()["types"])
+    ver, lines = defs.diff_against_shipped(color)
+    assert ver == "2023.03.1-2026.03.3" and any("+DefineFeature Foo" in l for l in lines)
+
+
+def test_installed_rdkit_default_is_allow_listed():
+    """The canary: RDKit published a BaseFeatures.fdef this package has not reviewed.
+
+    Fix by reviewing the text, then ``python scripts/definition_allowlist.py --write``
+    (add ``--releases`` for a range). The message carries what the review needs: the
+    pre-pass result on the new text and its diff against the nearest shipped text.
+    A text the pre-pass refuses must not be added."""
     rdkit = pytest.importorskip("rdkit")
     from rdkit import RDConfig
     text = open(os.path.join(RDConfig.RDDataDir, "BaseFeatures.fdef"), encoding="utf-8").read()
-    if rdkit.__version__ == "2026.09.1":
-        assert reference.definition_hash(text) == BASE_HASH
+    h = reference.definition_hash(text)
+    if defs.is_shipped(h):
+        return
+    try:
+        summary = reference.check_definition_text(text, "rdkit_fdef", None)
+        review = f"the pre-pass accepts it: {summary}"
+    except CorpusValidationError as e:
+        review = f"the pre-pass REFUSES it ({e.code}): do not add it. {e}"
+    near, lines = defs.diff_against_shipped({"generator": "rdkit_fdef", "definition": text})
+    raise AssertionError(
+        f"RDKit {rdkit.__version__} ships a BaseFeatures.fdef (sha256 {h}) that is not in "
+        f"roshambo3's allow-list, so color corpora built with it would be refused as untrusted.\n"
+        f"Review: {review}\nDiff against RDKit {near}:\n" + "".join(lines[:60]) +
+        "\nTo add it: python scripts/definition_allowlist.py --write")
 
 
 def test_shipped_definition_passes_without_trust(xdg):

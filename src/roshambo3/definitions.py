@@ -126,10 +126,19 @@ def _definition_text(color: dict) -> str:
 
 @dataclass(frozen=True)
 class Shipped:
+    """One shipped ``BaseFeatures.fdef`` text. ``version`` names the package-data
+    directory (a release the bytes were copied from); ``releases`` is every RDKit
+    release known to ship exactly this text, e.g. ``"2023.03.1-2026.03.3"``."""
     version: str
     hash: str
     text: str
     date_added: str
+    releases: str = ""
+
+    @property
+    def label(self) -> str:
+        """What a message calls this text: its release range, else its version."""
+        return self.releases or self.version
 
 
 _shipped_cache: Optional[list] = None
@@ -153,13 +162,14 @@ def shipped_definitions() -> list:
             if len(parts) < 3 or not _FULL.match(parts[0]):
                 continue
             h, ver, date = parts[0], parts[1], parts[2]
+            releases = parts[3].strip() if len(parts) > 3 else ""
             try:
                 with open(os.path.join(_DATA, ver, "BaseFeatures.fdef"), "rb") as f:
                     text = f.read().decode("utf-8")
             except (OSError, UnicodeError):
                 continue
             if reference.definition_hash(text) == h:
-                out.append(Shipped(ver, h, text, date))
+                out.append(Shipped(ver, h, text, date, releases))
         out.sort(key=lambda s: _version_key(s.version))
         _shipped_cache = out
     return list(_shipped_cache)
@@ -513,22 +523,22 @@ def _differs_line(color: dict, ship: Optional[Shipped]) -> str:
     if changes:
         bits.append("changes " + ", ".join(changes))
     if not bits:
-        bits.append(f"same families and patterns as RDKit {ship.version}'s BaseFeatures; "
+        bits.append(f"same families and patterns as RDKit {ship.label}'s BaseFeatures; "
                     f"differs only in other text")
     return "; ".join(bits)
 
 
 def diff_against_shipped(color: dict) -> tuple:
-    """``(shipped version or None, unified-diff lines)`` against the nearest
+    """``(shipped release label or None, unified-diff lines)`` against the nearest
     shipped default (fewest changed lines; ties to the newest RDKit)."""
     ship = _nearest_shipped(color)
     if ship is None:
         return None, []
     mine = _definition_text(color).splitlines(keepends=True)
     theirs = ship.text.splitlines(keepends=True)
-    d = difflib.unified_diff(theirs, mine, fromfile=f"BaseFeatures.fdef (RDKit {ship.version})",
+    d = difflib.unified_diff(theirs, mine, fromfile=f"BaseFeatures.fdef (RDKit {ship.label})",
                              tofile="corpus definition")
-    return ship.version, list(d)
+    return ship.label, list(d)
 
 
 # ---------------------------------------------------------------------------

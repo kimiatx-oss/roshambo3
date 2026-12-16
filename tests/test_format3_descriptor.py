@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import builtins
 import copy
+import hashlib
 import json
 import pathlib
 import shutil
@@ -12,7 +13,7 @@ import tempfile
 import numpy as np
 import pytest
 
-from roshambo3 import pharmacophore
+from roshambo3 import definitions, pharmacophore
 from roshambo3.format.r3g import descriptor, reference, validate
 
 
@@ -61,9 +62,14 @@ class TestFingerprint:
         assert descriptor.fingerprint(changed) != expected
 
     def test_definition_hash_is_the_reference_hash(self):
-        color = _base_color()
-        assert descriptor.definition_hash(color["definition"]) == (
+        # The hash is the SHA-256 of the raw file. Pinned to the shipped 2026.03.4 -
+        # 2026.09.2 text, not to whichever BaseFeatures.fdef this RDKit installs.
+        text = definitions.shipped_text(
             "766f9790513f8f94c67ec6d1c8b6d5bede59b81f6da8c2081f57e49fb28d9784")
+        assert descriptor.definition_hash(text) == hashlib.sha256(text.encode()).hexdigest() == (
+            "766f9790513f8f94c67ec6d1c8b6d5bede59b81f6da8c2081f57e49fb28d9784")
+        assert descriptor.definition_hash(_base_color()["definition"]) == hashlib.sha256(
+            _base_color()["definition"].encode()).hexdigest()
         assert descriptor.definition_hash("a\r\nb\rc") == descriptor.definition_hash("a\nb\nc")
 
 
@@ -74,8 +80,10 @@ class TestDescriptorColor:
         with open(generator.fdefName, encoding="utf-8") as definition_file:
             expected_definition = reference.normalize_definition(definition_file.read())
         assert color["definition"] == expected_definition
-        assert descriptor.definition_hash(color["definition"]) == (
-            "766f9790513f8f94c67ec6d1c8b6d5bede59b81f6da8c2081f57e49fb28d9784")
+        # whichever text this RDKit installs, it is one of the shipped ones, byte for byte
+        h = descriptor.definition_hash(color["definition"])
+        assert definitions.is_shipped(h), f"RDKit {color['rdkit_version']} ships an unlisted fdef {h}"
+        assert definitions.shipped_text(h) == color["definition"]
         assert color["types"] == [name for name, _ in pharmacophore.WORK_DESCENDING_FEATURE_ORDER]
         validate._check_color(color, "test color")
 

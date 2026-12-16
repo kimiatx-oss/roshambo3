@@ -14,7 +14,8 @@ The underlying method is the first-order Gaussian shape overlap of
 Grant & Pickup, J. Phys. Chem. 99, 3503 (1995),
 https://doi.org/10.1021/j100011a016.
 
-The package includes RDKit's BaseFeatures.fdef under the BSD-3-Clause license.
+The package includes RDKit's BaseFeatures.fdef (the three texts released since 2023.03.1)
+under the BSD-3-Clause license.
 Its copyright notice, license conditions, and disclaimer are distributed at
 roshambo3/data/definitions/LICENSE (src/roshambo3/data/definitions/LICENSE in
 the source tree).
